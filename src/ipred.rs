@@ -302,6 +302,39 @@ pub(crate) fn filter_strength(wh: i32, angle: i32, is_sm: bool) -> i32 {
     0
 }
 
+/// Scratch block for a second prediction that is then blended into the
+/// destination: up to 64 rows at a stride of 64.
+///
+/// A directional block with edge blending or several reference lines needs
+/// one per call, and clearing all 64 rows costs more than predicting a small
+/// block, so only the rows the block uses are cleared and handed out.
+pub(crate) struct PredScratch<P> {
+    buf: core::mem::MaybeUninit<[P; 64 * 64]>,
+}
+
+impl<P: Pixel> PredScratch<P> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: core::mem::MaybeUninit::uninit(),
+        }
+    }
+
+    /// The first `h` rows, zeroed.
+    #[inline(always)]
+    pub(crate) fn rows(&mut self, h: usize) -> &mut [P] {
+        let n = h.min(64) * 64;
+        // SAFETY: `n` samples fit the buffer, the pixel types are plain
+        // integers for which all-zero bytes are a valid value, and the slice
+        // only covers what was just written.
+        unsafe {
+            let p = self.buf.as_mut_ptr().cast::<P>();
+            core::ptr::write_bytes(p, 0, n);
+            core::slice::from_raw_parts_mut(p, n)
+        }
+    }
+}
+
 pub(crate) fn filter_edge<P: Pixel>(
     out: &mut [P],
     sz: usize,
@@ -322,13 +355,38 @@ pub(crate) fn filter_edge<P: Pixel>(
         out[i as usize] = inp[iclip(i, from, to - 1) as usize];
         i += 1;
     }
-    while i < imin(lim_to, sz as i32) {
+    let end = imin(lim_to, sz as i32);
+    let kernel = KERNEL[strength - 1].map(i32::from);
+    let clipped = |i: i32| {
         let mut s = 0i32;
-        for j in 0..5 {
-            s += inp[iclip(i - 2 + j, from, to - 1) as usize].into()
-                * KERNEL[strength - 1][j as usize] as i32;
+        for (j, k) in kernel.iter().enumerate() {
+            s += inp[iclip(i - 2 + j as i32, from, to - 1) as usize].into() * k;
         }
-        out[i as usize] = P::from_i32((s + 8) >> 4);
+        P::from_i32((s + 8) >> 4)
+    };
+    // Where all five taps lie inside `from..to` no index needs clamping, and
+    // the run is filtered from five shifted views of the input.
+    let plain_end = imin(end, to - 2);
+    while i < imin(end, from + 2) {
+        out[i as usize] = clipped(i);
+        i += 1;
+    }
+    if i < plain_end {
+        let n = (plain_end - i) as usize;
+        let base = (i - 2) as usize;
+        let taps: [&[P]; 5] = core::array::from_fn(|j| &inp[base + j..base + j + n]);
+        for (x, o) in out[i as usize..i as usize + n].iter_mut().enumerate() {
+            let s = taps[0][x].into() * kernel[0]
+                + taps[1][x].into() * kernel[1]
+                + taps[2][x].into() * kernel[2]
+                + taps[3][x].into() * kernel[3]
+                + taps[4][x].into() * kernel[4];
+            *o = P::from_i32((s + 8) >> 4);
+        }
+        i = plain_end;
+    }
+    while i < end {
+        out[i as usize] = clipped(i);
         i += 1;
     }
     while i < sz as i32 {
@@ -421,6 +479,28 @@ pub(crate) fn ipred_dc_top_8bpc(
     ipred_dc_top(BitDepth8, dst, stride, tl, o, width, height, angle);
 }
 
+/// `dst[x] = (top[x] * (128 - wt) + dc * wt + 64) >> 7`: one row of the DC
+/// predictor blended towards the row above.
+#[inline(always)]
+fn ibp_blend_top_row<P: Pixel>(dst: &mut [P], top: &[P], wt: u8, dc: u32) {
+    let inv = 128 - wt as u32;
+    let dc_w = dc * wt as u32;
+    let top = &top[..dst.len()];
+    for (d, t) in dst.iter_mut().zip(top) {
+        *d = P::from_i32(((t.as_u16() as u32 * inv + dc_w + 64) >> 7) as i32);
+    }
+}
+
+/// `dst[x] = (left * (128 - w[x]) + dc * w[x] + 64) >> 7`: one row of the DC
+/// predictor blended towards the pixel to its left.
+#[inline(always)]
+fn ibp_blend_left_row<P: Pixel>(dst: &mut [P], weights: &[u8], left: u32, dc: u32) {
+    let weights = &weights[..dst.len()];
+    for (d, &w) in dst.iter_mut().zip(weights) {
+        *d = P::from_i32(((left * (128 - w as u32) + dc * w as u32 + 64) >> 7) as i32);
+    }
+}
+
 pub(crate) fn ipred_dc_top<BD: BitDepth>(
     _bd: BD,
     dst: &mut [BD::Pixel],
@@ -438,14 +518,7 @@ pub(crate) fn ipred_dc_top<BD: BitDepth>(
         let h = height >> 2;
         let w_y = &DC_IBP_WEIGHTS[h..];
         for y in 0..h {
-            let wy = 128 - w_y[y] as u32;
-            let dc_wy = dc * w_y[y] as u32;
-            let dst_row = &mut dst[off..off + width];
-            for (x, dst_px) in dst_row.iter_mut().enumerate() {
-                *dst_px = BD::Pixel::from_i32(
-                    ((tl[o + 1 + x].as_u16() as u32 * wy + dc_wy + 64) >> 7) as i32,
-                );
-            }
+            ibp_blend_top_row(&mut dst[off..off + width], &tl[o + 1..], w_y[y], dc);
             off += stride;
         }
         height -= h;
@@ -492,12 +565,7 @@ pub(crate) fn ipred_dc_left<BD: BitDepth>(
         let w_x = &DC_IBP_WEIGHTS[w..];
         for y in 0..height {
             let left = tl[o - 1 - y].as_u16() as u32;
-            let dst_row = &mut dst[off..off + w];
-            for (x, dst_px) in dst_row.iter_mut().enumerate() {
-                *dst_px = BD::Pixel::from_i32(
-                    ((left * (128 - w_x[x] as u32) + dc * w_x[x] as u32 + 64) >> 7) as i32,
-                );
-            }
+            ibp_blend_left_row(&mut dst[off..off + w], w_x, left, dc);
             off += stride;
         }
         off = 0;
@@ -545,15 +613,8 @@ pub(crate) fn ipred_dc<BD: BitDepth>(
         let x_start = if width < height { w } else { 0 };
         let w_y = &DC_IBP_WEIGHTS[h..];
         for y in 0..h {
-            let wy = 128 - w_y[y] as u32;
-            let dc_wy = dc * w_y[y] as u32;
             let dst_row = &mut dst[off + x_start..off + width];
-            for (x, dst_px) in dst_row.iter_mut().enumerate() {
-                let x = x_start + x;
-                *dst_px = BD::Pixel::from_i32(
-                    ((tl[o + 1 + x].as_u16() as u32 * wy + dc_wy + 64) >> 7) as i32,
-                );
-            }
+            ibp_blend_top_row(dst_row, &tl[o + 1 + x_start..], w_y[y], dc);
             off += stride;
         }
 
@@ -562,12 +623,7 @@ pub(crate) fn ipred_dc<BD: BitDepth>(
         let w_x = &DC_IBP_WEIGHTS[w..];
         for y in y_start..height {
             let left = tl[o - 1 - y].as_u16() as u32;
-            let dst_row = &mut dst[off..off + w];
-            for (x, dst_px) in dst_row.iter_mut().enumerate() {
-                *dst_px = BD::Pixel::from_i32(
-                    ((left * (128 - w_x[x] as u32) + dc * w_x[x] as u32 + 64) >> 7) as i32,
-                );
-            }
+            ibp_blend_left_row(&mut dst[off..off + w], w_x, left, dc);
             off += stride;
         }
         off = h * stride + w;
@@ -3174,4 +3230,97 @@ pub(crate) fn cfl_pred_raw<BD: BitDepth>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod row_rewrite_tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn r(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as u32 % n
+        }
+    }
+
+    /// The edge filter as originally written: every tap index clamped.
+    #[allow(clippy::too_many_arguments)]
+    fn filter_edge_clamped(
+        out: &mut [u16],
+        sz: usize,
+        lim_from: i32,
+        lim_to: i32,
+        inp: &[u16],
+        from: i32,
+        to: i32,
+        strength: usize,
+    ) {
+        static KERNEL: [[u8; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+        let mut i: i32 = 0;
+        while i < imin(sz as i32, lim_from) {
+            out[i as usize] = inp[iclip(i, from, to - 1) as usize];
+            i += 1;
+        }
+        while i < imin(lim_to, sz as i32) {
+            let mut s = 0i32;
+            for j in 0..5 {
+                s += inp[iclip(i - 2 + j, from, to - 1) as usize] as i32
+                    * KERNEL[strength - 1][j as usize] as i32;
+            }
+            out[i as usize] = ((s + 8) >> 4) as u16;
+            i += 1;
+        }
+        while i < sz as i32 {
+            out[i as usize] = inp[iclip(i, from, to - 1) as usize];
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn filter_edge_matches_clamped_form() {
+        let mut rng = Rng(0xed6e_f117_e400);
+        for iter in 0..40_000 {
+            let len = 1 + rng.r(80) as usize;
+            let inp: Vec<u16> = (0..len).map(|_| rng.r(4096) as u16).collect();
+            let from = rng.r(len as u32) as i32;
+            let to = from + 1 + rng.r((len as i32 - from) as u32) as i32;
+            let sz = rng.r(100) as usize;
+            let lim_from = rng.r(110) as i32 - 5;
+            let lim_to = rng.r(110) as i32 - 5;
+            let strength = 1 + rng.r(3) as usize;
+            let (mut a, mut b) = (vec![9u16; sz], vec![9u16; sz]);
+            filter_edge_clamped(&mut a, sz, lim_from, lim_to, &inp, from, to, strength);
+            filter_edge(&mut b, sz, lim_from, lim_to, &inp, from, to, strength);
+            assert_eq!(
+                a, b,
+                "iter {iter} sz {sz} lim {lim_from}..{lim_to} range {from}..{to} k {strength}"
+            );
+        }
+    }
+
+    #[test]
+    fn ibp_rows_match_formula() {
+        let mut rng = Rng(0x1b9_b1e4_d000);
+        for _ in 0..4000 {
+            let n = 1 + rng.r(64) as usize;
+            let top: Vec<u16> = (0..n + 3).map(|_| rng.r(4096) as u16).collect();
+            let weights: Vec<u8> = (0..n + 3).map(|_| rng.r(129) as u8).collect();
+            let (wt, dc, left) = (rng.r(129) as u8, rng.r(4096), rng.r(4096));
+            let mut a = vec![0u16; n];
+            ibp_blend_top_row(&mut a, &top, wt, dc);
+            for x in 0..n {
+                let want = (top[x] as u32 * (128 - wt as u32) + dc * wt as u32 + 64) >> 7;
+                assert_eq!(a[x] as u32, want);
+            }
+            ibp_blend_left_row(&mut a, &weights, left, dc);
+            for x in 0..n {
+                let w = weights[x] as u32;
+                assert_eq!(a[x] as u32, (left * (128 - w) + dc * w + 64) >> 7);
+            }
+        }
+    }
 }

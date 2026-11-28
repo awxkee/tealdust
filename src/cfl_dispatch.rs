@@ -223,14 +223,20 @@ pub(crate) type CflGenMatHbdFn = for<'a> unsafe fn(CflGenMatHbd<'a>);
 pub(crate) type CflMhccpPred8Fn = for<'a> unsafe fn(CflMhccpPred8<'a>);
 pub(crate) type CflMhccpPredHbdFn = for<'a> unsafe fn(CflMhccpPredHbd<'a>);
 
+/// Whether the SIMD MHCCP kernels' plain `(a * b + round) >> 16` equals the
+/// scalar `mul32(a, b, 16)` for the two sample-weighting coefficients.
+///
+/// `mul32` keeps every operand bit while `bits(a) + bits(b) <= 29`, and both
+/// multiplicands (a neighbor sample and the squared, rescaled sample) are
+/// below `1 << sample_bits`. The third coefficient only meets the constant
+/// mid-grey value, which every kernel multiplies with the scalar `mul32`.
 #[inline(always)]
 #[allow(unused)]
-pub(crate) fn cfl_mhccp_coeffs_fit_fast_mul(alpha: &[i32; 3]) -> bool {
-    // For AV2 MHCCP predictors v0/sqrnd(v1) are bounded by the pixel max
-    // (255 for 8bpc, <=4095 for current HBD).  With |alpha| <= 65535 the
-    // scalar mul32(a, b, 16) never enters its operand-dropping path, so the SIMD
-    // `(a * b + sign-round) >> 16` path is exact.
-    alpha.iter().all(|&a| a.unsigned_abs() <= 65_535)
+pub(crate) fn cfl_mhccp_coeffs_fit_fast_mul(alpha: &[i32; 3], sample_bits: i32) -> bool {
+    debug_assert!((8..=12).contains(&sample_bits));
+    alpha[..2]
+        .iter()
+        .all(|&a| a.unsigned_abs() < 1 << (29 - sample_bits))
 }
 
 #[inline(always)]
@@ -1803,4 +1809,94 @@ pub(crate) fn resolve_cfl_apply_444_hbd() -> CflApplyHbdFn {
         }
         _f
     })
+}
+
+#[cfg(test)]
+mod mhccp_pred_tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn r(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as u32 % n
+        }
+    }
+
+    /// Coefficients from tiny to past the point where `mul32` starts
+    /// dropping operand bits, so both the SIMD and the fallback are hit.
+    fn alpha(rng: &mut Rng) -> [i32; 3] {
+        core::array::from_fn(|_| {
+            let bits = 1 + rng.r(23);
+            rng.r(1 << bits) as i32 - (1 << (bits - 1))
+        })
+    }
+
+    const DIRS: [CflMhDir; 4] = [
+        CflMhDir::Center,
+        CflMhDir::Top,
+        CflMhDir::Left,
+        CflMhDir::All,
+    ];
+    const SRC_OFF: usize = 256;
+    const SRC_LEN: usize = SRC_OFF + 64 * 64 + 256;
+
+    /// The resolved MHCCP prediction kernels against the scalar ones.
+    #[test]
+    fn resolved_matches_scalar() {
+        let mut rng = Rng(0x3c0f_fee5_eed1);
+        for iter in 0..6000 {
+            let w = [4usize, 8, 16, 32, 64][rng.r(5) as usize];
+            let h = [4usize, 8, 16, 32, 64][rng.r(5) as usize];
+            let alpha = alpha(&mut rng);
+            let edge_flags = (rng.r(4) as i32) << 2;
+            let dir = DIRS[rng.r(4) as usize];
+            let ds = w + rng.r(5) as usize;
+            let what = format!("iter {iter} {w}x{h} alpha {alpha:?} edges {edge_flags} {dir:?}");
+            if iter % 2 == 0 {
+                let src: Vec<u8> = (0..SRC_LEN).map(|_| rng.r(256) as u8).collect();
+                let (mut d0, mut d1) = (vec![7u8; ds * h], vec![7u8; ds * h]);
+                let args = |dst| CflMhccpPred8 {
+                    dst,
+                    dst_stride: ds,
+                    src: &src,
+                    src_off: SRC_OFF,
+                    src_top_stride: w,
+                    w,
+                    h,
+                    alpha,
+                    edge_flags,
+                    dir,
+                };
+                cfl_mhccp_pred_8bpc_scalar(args(&mut d0));
+                unsafe { resolve_cfl_mhccp_pred_8bpc()(args(&mut d1)) };
+                assert_eq!(d0, d1, "{what}");
+            } else {
+                let bitdepth = [10, 12][rng.r(2) as usize];
+                let max = 1u32 << bitdepth;
+                let src: Vec<u16> = (0..SRC_LEN).map(|_| rng.r(max) as u16).collect();
+                let (mut d0, mut d1) = (vec![7u16; ds * h], vec![7u16; ds * h]);
+                let args = |dst| CflMhccpPredHbd {
+                    dst,
+                    dst_stride: ds,
+                    src: &src,
+                    src_off: SRC_OFF,
+                    src_top_stride: w,
+                    w,
+                    h,
+                    alpha,
+                    edge_flags,
+                    dir,
+                    bitdepth,
+                    bitdepth_max: max as i32 - 1,
+                };
+                cfl_mhccp_pred_hbd_scalar(args(&mut d0));
+                unsafe { resolve_cfl_mhccp_pred_hbd()(args(&mut d1)) };
+                assert_eq!(d0, d1, "{bitdepth}-bit {what}");
+            }
+        }
+    }
 }

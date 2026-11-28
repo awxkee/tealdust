@@ -1558,8 +1558,6 @@ pub(crate) fn ns_wiener_single_uv_8bpc(
     }
 }
 
-// On aarch64 the NEON unit kernel always takes over.
-#[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
 pub(crate) fn gdf_prep_8bpc(
     exec: &crate::exec_context::ExecContext,
     dst: &mut [i8],
@@ -1578,36 +1576,10 @@ pub(crate) fn gdf_prep_8bpc(
     qp_idx: usize,
     edges: u8,
 ) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let _ = exec;
-        // SAFETY: NEON is part of the aarch64 baseline.
+    if let Some(unit) = exec.gdf_prep_unit_8bpc {
+        // SAFETY: the context only holds kernels this CPU supports.
         return unsafe {
-            crate::neon::gdf_prep_unit_neon(
-                dst,
-                dst_stride,
-                p,
-                p_off,
-                stride,
-                left,
-                lpf,
-                lpf_off,
-                lpf_bottom,
-                lpf_bottom_off,
-                w,
-                h,
-                ref_dst_idx,
-                qp_idx,
-                edges,
-                0,
-            )
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 was just detected.
-        return unsafe {
-            crate::avx::gdf_prep_unit_avx2(
+            unit(
                 dst,
                 dst_stride,
                 p,
@@ -1833,45 +1805,13 @@ pub(crate) fn gdf_prep_hbd(
     edges: u8,
     bitdepth_max: i32,
 ) {
-    #[cfg(target_arch = "aarch64")]
-    if gdf_bitdepth_from_max(bitdepth_max) != 8 {
-        let down_shift = if gdf_bitdepth_from_max(bitdepth_max) == 12 {
-            2
-        } else {
-            0
-        };
-        // SAFETY: NEON is part of the aarch64 baseline.
+    // The unit kernels work on 10-bit normalized rows of 10- and 12-bit input.
+    let bitdepth = gdf_bitdepth_from_max(bitdepth_max);
+    if let (Some(unit), true) = (exec.gdf_prep_unit_hbd, bitdepth != 8) {
+        let down_shift = if bitdepth == 12 { 2 } else { 0 };
+        // SAFETY: the context only holds kernels this CPU supports.
         return unsafe {
-            crate::neon::gdf_prep_unit_neon(
-                dst,
-                dst_stride,
-                p,
-                p_off,
-                stride,
-                left,
-                lpf,
-                lpf_off,
-                lpf_bottom,
-                lpf_bottom_off,
-                w,
-                h,
-                ref_dst_idx,
-                qp_idx,
-                edges,
-                down_shift,
-            )
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-    if gdf_bitdepth_from_max(bitdepth_max) != 8 && std::is_x86_feature_detected!("avx2") {
-        let down_shift = if gdf_bitdepth_from_max(bitdepth_max) == 12 {
-            2
-        } else {
-            0
-        };
-        // SAFETY: AVX2 was just detected.
-        return unsafe {
-            crate::avx::gdf_prep_unit_avx2(
+            unit(
                 dst,
                 dst_stride,
                 p,
@@ -2864,9 +2804,7 @@ fn lr_sbrow(
                 let src_row = border_src_off + row * abs_stride;
                 if src_row >= n && src_row < p.len() {
                     let start = src_row - n;
-                    for i in 0..n.min(6) {
-                        pre_lr_border[bit][row][6 - n + i] = p[start + i];
-                    }
+                    pre_lr_border[bit][row][6 - n..].copy_from_slice(&p[start..start + n]);
                 }
             }
         }
@@ -4922,9 +4860,7 @@ fn lr_sbrow_hbd_inner(
                 let src_row = border_src_off + row * abs_stride;
                 if src_row >= n && src_row < p.len() {
                     let start = src_row - n;
-                    for i in 0..n.min(6) {
-                        pre_lr_border[bit][row][6 - n + i] = p[start + i];
-                    }
+                    pre_lr_border[bit][row][6 - n..].copy_from_slice(&p[start..start + n]);
                 }
             }
         }
@@ -5257,10 +5193,7 @@ mod pcw_feature_tests {
     }
 }
 
-#[cfg(all(
-    test,
-    any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx"))
-))]
+#[cfg(test)]
 mod gdf_prep_unit_tests {
     use super::*;
 
@@ -5293,19 +5226,16 @@ mod gdf_prep_unit_tests {
             .collect()
     }
 
-    #[cfg(target_arch = "x86_64")]
-    use crate::avx::gdf_prep_unit_avx2 as gdf_prep_unit_simd;
-    #[cfg(target_arch = "aarch64")]
-    use crate::neon::gdf_prep_unit_neon as gdf_prep_unit_simd;
-
     /// The SIMD unit kernel against the portable row path, over all table
     /// sets, edge combinations, sizes and bit depths.
     #[test]
     fn unit_simd_matches_rows() {
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx2") {
+        let (Some(unit_8bpc), Some(unit_hbd)) = (
+            crate::rowops_dispatch::resolve_gdf_prep_unit_8bpc(),
+            crate::rowops_dispatch::resolve_gdf_prep_unit_hbd(),
+        ) else {
             return;
-        }
+        };
         let exec = crate::exec_context::ExecContext::new();
         let mut rng = Rng(0x9df_c0de_7711);
         for iter in 0..3000 {
@@ -5346,7 +5276,7 @@ mod gdf_prep_unit_tests {
                     edges,
                 );
                 unsafe {
-                    gdf_prep_unit_simd(
+                    unit_8bpc(
                         &mut got,
                         64,
                         &p,
@@ -5392,7 +5322,7 @@ mod gdf_prep_unit_tests {
                     max as i32 - 1,
                 );
                 unsafe {
-                    gdf_prep_unit_simd(
+                    unit_hbd(
                         &mut got,
                         64,
                         &p,

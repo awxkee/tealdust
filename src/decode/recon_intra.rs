@@ -2177,41 +2177,24 @@ pub(crate) fn mc_w_mask<BD: BitDepth>(
     ss_hor: bool,
     ss_ver: bool,
 ) {
-    let _ = exec;
     if BD::BPC == 8 {
         let d8: &mut [u8] = BD::Pixel::slice_as_ne_bytes_mut(dst);
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected.
-            return unsafe {
-                crate::avx::w_mask_8bpc_avx2(
-                    d8,
-                    dst_stride,
-                    tmp1,
-                    tmp2,
-                    w,
-                    h,
-                    m,
-                    mask_stride,
-                    sign,
-                    ss_hor,
-                    ss_ver,
-                )
-            };
-        }
-        crate::mc::w_mask_8bpc(
-            d8,
-            dst_stride,
-            tmp1,
-            tmp2,
-            w,
-            h,
-            m,
-            mask_stride,
-            sign,
-            ss_hor,
-            ss_ver,
-        );
+        // SAFETY: the context only holds kernels this CPU supports.
+        unsafe {
+            (exec.w_mask_8bpc)(
+                d8,
+                dst_stride,
+                tmp1,
+                tmp2,
+                w,
+                h,
+                m,
+                mask_stride,
+                sign,
+                ss_hor,
+                ss_ver,
+            )
+        };
     } else {
         crate::mc::w_mask(
             bd,

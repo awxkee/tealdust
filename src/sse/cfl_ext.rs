@@ -793,7 +793,7 @@ impl Lo4 for u16 {
 
 #[target_feature(enable = "sse4.1")]
 pub(crate) fn cfl_mhccp_pred_8bpc_sse41(args: CflMhccpPred8<'_>) {
-    if !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha) {
+    if !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha, 8) {
         return crate::cfl_dispatch::cfl_mhccp_pred_8bpc_scalar(args);
     }
     let CflMhccpPred8 {
@@ -826,7 +826,9 @@ pub(crate) fn cfl_mhccp_pred_8bpc_sse41(args: CflMhccpPred8<'_>) {
 
 #[target_feature(enable = "sse4.1")]
 pub(crate) fn cfl_mhccp_pred_hbd_sse41(args: CflMhccpPredHbd<'_>) {
-    if !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha) {
+    if !(8..=12).contains(&args.bitdepth)
+        || !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha, args.bitdepth)
+    {
         return crate::cfl_dispatch::cfl_mhccp_pred_hbd_scalar(args);
     }
     let CflMhccpPredHbd {

@@ -1089,6 +1089,25 @@ pub(crate) fn resolve_cdef_filter_shapes() -> &'static [CdefFilterShapeFn; 4] {
     })
 }
 
+/// Whether the resolved shape kernels take the direction taps as (row,
+/// column) steps for any buffer stride. `cdef_brow` then filters interior
+/// blocks straight from a per-band buffer instead of padding each block.
+#[inline]
+pub(crate) fn resolve_cdef_band_buffer() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx"))))]
+    {
+        false
+    }
+}
+
 static CDEF_FILTER_HBD_SHAPES: OnceLock<[CdefFilterHbdShapeFn; 4]> = OnceLock::new();
 
 #[inline]

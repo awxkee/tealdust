@@ -839,6 +839,31 @@ pub(crate) fn warp_affine_8x8t_hbd_scalar(
     );
 }
 
+/// 8-bit `w_mask`: dst, dst stride, the two prepared predictions, width,
+/// height, mask, mask stride, mask sign, horizontal and vertical subsampling.
+pub(crate) type WMask8bpcFn =
+    unsafe fn(&mut [u8], usize, &[i16], &[i16], usize, usize, &mut [u8], usize, i32, bool, bool);
+
+static W_MASK_8BPC: OnceLock<WMask8bpcFn> = OnceLock::new();
+
+#[inline]
+pub(crate) fn resolve_w_mask_8bpc() -> WMask8bpcFn {
+    *W_MASK_8BPC.get_or_init(|| {
+        let mut _f = crate::mc::w_mask_8bpc as WMask8bpcFn;
+        #[cfg(target_arch = "aarch64")]
+        {
+            _f = crate::neon::w_mask_8bpc_neon as WMask8bpcFn;
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                _f = crate::avx::w_mask_8bpc_avx2 as WMask8bpcFn;
+            }
+        }
+        _f
+    })
+}
+
 static WARP_8BPC: OnceLock<Warp8Fn> = OnceLock::new();
 static WARP_T_8BPC: OnceLock<Warp8tFn> = OnceLock::new();
 static WARP_HBD: OnceLock<WarpHbdFn> = OnceLock::new();
@@ -962,14 +987,10 @@ mod simd_vs_scalar {
             .collect()
     }
 
-    /// The AVX2 `w_mask` against the scalar one for every chroma layout,
+    /// The resolved `w_mask` against the scalar one for every chroma layout,
     /// mask sign, block size and both rows of a 4:2:0 pair.
-    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     #[test]
-    fn w_mask_avx2_matches_scalar() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
+    fn w_mask_resolved_matches_scalar() {
         let mut seed = 0x51ed_270bu32;
         let mut r = |n: u32| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1000,7 +1021,7 @@ mod simd_vs_scalar {
                             &mut d0, ds, &t1, &t2, w, h, &mut m0, ms, sign, ss_hor, ss_ver,
                         );
                         unsafe {
-                            crate::avx::w_mask_8bpc_avx2(
+                            resolve_w_mask_8bpc()(
                                 &mut d1, ds, &t1, &t2, w, h, &mut m1, ms, sign, ss_hor, ss_ver,
                             )
                         };

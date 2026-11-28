@@ -372,76 +372,80 @@ fn add_shifted_i16x8x2(lo: &mut __m256i, hi: &mut __m256i, v: __m256i, n: usize)
     }
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-pub(super) fn cdef_find_dir_from_rows_avx2(rows: &[__m128i; 8], var: &mut u32) -> i32 {
-    let zero = _mm256_setzero_si256();
-    let ones = _mm256_set1_epi16(1);
-    // Low lane as is, high lane with its eight words reversed.
-    let fwd_rev = _mm256_setr_epi8(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 14, 15, 12, 13, 10, 11, 8, 9, 6, 7,
-        4, 5, 2, 3, 0, 1,
-    );
-    let mut row_part = [zero; 4];
-    let mut col_sum = _mm_setzero_si128();
-    // Two directions per vector, one in each lane: both diagonals, the two
-    // alternates built from column pairs, and the two built from row pairs.
-    let (mut diag_lo, mut diag_hi) = (zero, zero);
-    let (mut alt01_lo, mut alt01_hi) = (zero, zero);
-    let (mut alt32_lo, mut alt32_hi) = (zero, zero);
-
-    for y in 0..8usize {
-        let row = rows[y];
-        col_sum = _mm_add_epi16(col_sum, row);
-
-        // [row | reversed row]; its adjacent-pair sums are [pairs | reversed pairs].
-        let both = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(row), fwd_rev);
-        add_shifted_i16x8x2(&mut diag_lo, &mut diag_hi, both, y);
-        add_shifted_i16x8x2(
-            &mut alt01_lo,
-            &mut alt01_hi,
-            _mm256_hadd_epi16(both, zero),
-            y,
-        );
-        // Direction 7 shifts row y by y / 2; direction 5 shifts it by
-        // 3 - y / 2, which is row 7 - y shifted by y / 2.
-        let mirrored = _mm256_set_m128i(rows[7 - y], row);
-        add_shifted_i16x8x2(&mut alt32_lo, &mut alt32_hi, mirrored, y >> 1);
-        if y < 4 {
-            // Rows y and 7 - y, as four partial dwords each.
-            row_part[y] = _mm256_madd_epi16(mirrored, ones);
-        }
-    }
-
-    // The eight row sums as words (their order does not matter).
-    let row_sums = _mm256_hadd_epi32(
-        _mm256_hadd_epi32(row_part[0], row_part[1]),
-        _mm256_hadd_epi32(row_part[2], row_part[3]),
-    );
-    let row_sums = _mm256_packs_epi32(row_sums, zero);
-
-    let lo = |v: __m256i| _mm256_castsi256_si128(v);
-    let hi = |v: __m256i| _mm256_extracti128_si256::<1>(v);
-    // The partial sums stay in registers; the taps past each direction's
-    // length are zero by construction of `add_shifted_i16x8x2`.
-    let cost_lo = sum4_avx2([
-        cost_diag_avx2(lo(diag_lo), lo(diag_hi)),
-        cost_alt_avx2(lo(alt01_lo), lo(alt01_hi)),
-        cost_hv_avx2(row_sums),
-        cost_alt_avx2(hi(alt01_lo), hi(alt01_hi)),
-    ]);
-    let cost_hi = sum4_avx2([
-        cost_diag_avx2(hi(diag_lo), hi(diag_hi)),
-        cost_alt_avx2(hi(alt32_lo), hi(alt32_hi)),
-        cost_hv_avx2(_mm256_zextsi128_si256(col_sum)),
-        cost_alt_avx2(lo(alt32_lo), lo(alt32_hi)),
-    ]);
-    let mut cost = [0u32; 8];
+/// Direction and variance of an 8x8 block given as eight rows of words.
+///
+/// Inlined into its AVX2 callers so the rows stay in registers; callers must
+/// have AVX2 enabled.
+#[inline(always)]
+pub(super) unsafe fn cdef_find_dir_from_rows_avx2(rows: &[__m128i; 8], var: &mut u32) -> i32 {
+    // SAFETY: the caller runs with AVX2 enabled.
     unsafe {
+        let zero = _mm256_setzero_si256();
+        let ones = _mm256_set1_epi16(1);
+        // Low lane as is, high lane with its eight words reversed.
+        let fwd_rev = _mm256_setr_epi8(
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 14, 15, 12, 13, 10, 11, 8, 9, 6,
+            7, 4, 5, 2, 3, 0, 1,
+        );
+        let mut row_part = [zero; 4];
+        let mut col_sum = _mm_setzero_si128();
+        // Two directions per vector, one in each lane: both diagonals, the two
+        // alternates built from column pairs, and the two built from row pairs.
+        let (mut diag_lo, mut diag_hi) = (zero, zero);
+        let (mut alt01_lo, mut alt01_hi) = (zero, zero);
+        let (mut alt32_lo, mut alt32_hi) = (zero, zero);
+
+        for y in 0..8usize {
+            let row = rows[y];
+            col_sum = _mm_add_epi16(col_sum, row);
+
+            // [row | reversed row]; its adjacent-pair sums are [pairs | reversed pairs].
+            let both = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(row), fwd_rev);
+            add_shifted_i16x8x2(&mut diag_lo, &mut diag_hi, both, y);
+            add_shifted_i16x8x2(
+                &mut alt01_lo,
+                &mut alt01_hi,
+                _mm256_hadd_epi16(both, zero),
+                y,
+            );
+            // Direction 7 shifts row y by y / 2; direction 5 shifts it by
+            // 3 - y / 2, which is row 7 - y shifted by y / 2.
+            let mirrored = _mm256_set_m128i(rows[7 - y], row);
+            add_shifted_i16x8x2(&mut alt32_lo, &mut alt32_hi, mirrored, y >> 1);
+            if y < 4 {
+                // Rows y and 7 - y, as four partial dwords each.
+                row_part[y] = _mm256_madd_epi16(mirrored, ones);
+            }
+        }
+
+        // The eight row sums as words (their order does not matter).
+        let row_sums = _mm256_hadd_epi32(
+            _mm256_hadd_epi32(row_part[0], row_part[1]),
+            _mm256_hadd_epi32(row_part[2], row_part[3]),
+        );
+        let row_sums = _mm256_packs_epi32(row_sums, zero);
+
+        let lo = |v: __m256i| _mm256_castsi256_si128(v);
+        let hi = |v: __m256i| _mm256_extracti128_si256::<1>(v);
+        // The partial sums stay in registers; the taps past each direction's
+        // length are zero by construction of `add_shifted_i16x8x2`.
+        let cost_lo = sum4_avx2([
+            cost_diag_avx2(lo(diag_lo), lo(diag_hi)),
+            cost_alt_avx2(lo(alt01_lo), lo(alt01_hi)),
+            cost_hv_avx2(row_sums),
+            cost_alt_avx2(hi(alt01_lo), hi(alt01_hi)),
+        ]);
+        let cost_hi = sum4_avx2([
+            cost_diag_avx2(hi(diag_lo), hi(diag_hi)),
+            cost_alt_avx2(hi(alt32_lo), hi(alt32_hi)),
+            cost_hv_avx2(_mm256_zextsi128_si256(col_sum)),
+            cost_alt_avx2(lo(alt32_lo), lo(alt32_hi)),
+        ]);
+        let mut cost = [0u32; 8];
         _mm_storeu_si128(cost.as_mut_ptr().cast(), cost_lo);
         _mm_storeu_si128(cost[4..].as_mut_ptr().cast(), cost_hi);
+        pick_cdef_dir(&cost, var)
     }
-    pick_cdef_dir(&cost, var)
 }
 
 #[inline]
@@ -1125,7 +1129,8 @@ pub(crate) fn cdef_find_dir_8bpc_avx2(img: &[u8], stride: usize, var: &mut u32) 
     rows[6] = _mm256_extracti128_si256::<1>(r26);
     rows[3] = _mm256_castsi256_si128(r37);
     rows[7] = _mm256_extracti128_si256::<1>(r37);
-    cdef_find_dir_from_rows_avx2(&rows, var)
+    // SAFETY: this function has AVX2 enabled.
+    unsafe { cdef_find_dir_from_rows_avx2(&rows, var) }
 }
 
 #[cfg(test)]

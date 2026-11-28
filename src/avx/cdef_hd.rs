@@ -958,7 +958,8 @@ pub(crate) fn cdef_find_dir_hbd_avx2(
     rows[6] = _mm256_extracti128_si256::<1>(r26);
     rows[3] = _mm256_castsi256_si128(r37);
     rows[7] = _mm256_extracti128_si256::<1>(r37);
-    super::cdef::cdef_find_dir_from_rows_avx2(&rows, var)
+    // SAFETY: this function has AVX2 enabled.
+    unsafe { super::cdef::cdef_find_dir_from_rows_avx2(&rows, var) }
 }
 
 #[cfg(test)]

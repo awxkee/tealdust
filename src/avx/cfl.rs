@@ -1835,7 +1835,7 @@ fn mhccp_pred_one_8(alpha: &[i32; 3], a2v2: i32, v0: i32, v1: i32) -> u8 {
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn cfl_mhccp_pred_8bpc_avx2(args: CflMhccpPred8<'_>) {
-    if !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha) || args.w < 8 {
+    if !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha, 8) || args.w < 8 {
         crate::cfl_dispatch::cfl_mhccp_pred_8bpc_scalar(args);
         return;
     }

@@ -913,6 +913,23 @@ fn cdef_backup2lines_bank<P: Pixel>(
     }
 }
 
+/// The two pre-CDEF columns left of plane column `col`, for the first `rows`
+/// rows of the band buffer `band`: what `cdef_backup2x8` saves before a block
+/// is filtered, read back from the band's untouched copy instead.
+fn cdef_band_left<P: Pixel>(
+    dst: &mut [[P; 2]; 8],
+    band: &[i16],
+    ts: usize,
+    col: usize,
+    rows: usize,
+) {
+    for (r, d) in dst.iter_mut().take(rows).enumerate() {
+        // Plane column c of band row r sits at (2 + r) * ts + 2 + c.
+        let i = (2 + r) * ts + col;
+        *d = [P::from_i32(band[i] as i32), P::from_i32(band[i + 1] as i32)];
+    }
+}
+
 /// Backup a pre-CDEF 2x8 left-column block from a plane into `dst[8]`
 fn cdef_backup2x8<P: Pixel>(
     dst: &mut [[P; 2]; 8],
@@ -1053,12 +1070,7 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
         // block each. Every CDEF input pixel of a band is pre-CDEF: its own
         // rows are still untouched when the band starts, and the rows above
         // and below come from the saved seams, exactly as in `cdef_padding`.
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        let use_band = std::is_x86_feature_detected!("avx2");
-        #[cfg(target_arch = "aarch64")]
-        let use_band = true;
-        #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx"))))]
-        let use_band = false;
+        let use_band = exec.cdef_band_buffer;
         let band_w = [
             (p.bw.max(0) as usize) * 4,
             ((p.bw.max(0) as usize) * 4) >> ss_hor,
@@ -1155,7 +1167,14 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
                     let flag = ccm[0] | ccm[1] | ccm[2];
                     let do_left = flag & !prev_flag;
                     prev_flag |= flag;
-                    if do_left != 0 && (edges & CDEF_HAVE_LEFT) != 0 {
+                    if use_band {
+                        // CCSO's left luma columns come from the band's
+                        // pre-CDEF copy; nothing needs saving ahead of time.
+                        if flag != 0 && (edges & CDEF_HAVE_LEFT) != 0 {
+                            let col = sb_y - row_y;
+                            cdef_band_left(&mut lr_bak[bit][0], &band_y, band_ts[0], col, 8);
+                        }
+                    } else if do_left != 0 && (edges & CDEF_HAVE_LEFT) != 0 {
                         if do_left & BACKUP_2X8_Y != 0 {
                             cdef_backup2x8(&mut lr_bak[bit][0], y, sb_y, y_ls, 0, 8);
                         }
@@ -1303,7 +1322,7 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
 
                         let do_left = flag & !prev_flag;
                         prev_flag = flag;
-                        if do_left != 0 && (edges & CDEF_HAVE_LEFT) != 0 {
+                        if !use_band && do_left != 0 && (edges & CDEF_HAVE_LEFT) != 0 {
                             if do_left & BACKUP_2X8_Y != 0 {
                                 cdef_backup2x8(&mut lr_bak[bit][0], y, b_y, y_ls, 0, 8);
                             }
@@ -1312,7 +1331,7 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
                                 cdef_backup2x8(&mut lr_bak[bit][2], v, b_uv, uv_ls, 0, 8 >> ss_ver);
                             }
                         }
-                        if (edges & CDEF_HAVE_RIGHT) != 0 {
+                        if !use_band && (edges & CDEF_HAVE_RIGHT) != 0 {
                             let other = 1 - bit;
                             if flag & BACKUP_2X8_Y != 0 {
                                 cdef_backup2x8(&mut lr_bak[other][0], y, b_y, y_ls, 8, 8);
@@ -1348,6 +1367,17 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
                                     | CDEF_HAVE_BOTTOM;
                         let band_o_y = 2 * band_ts[0] + 2 + (b_y - row_y);
                         let band_o_uv = 2 * band_ts[1] + 2 + (b_uv - row_uv);
+                        if use_band && !from_band && fedges & CDEF_HAVE_LEFT != 0 {
+                            // A block padded the old way still takes its left
+                            // columns from the band rather than from backups.
+                            let col = b_y - row_y;
+                            cdef_band_left(&mut lr_bak[bit][0], &band_y, band_ts[0], col, 8);
+                            if have_chroma {
+                                let (col, rows) = (b_uv - row_uv, 8 >> ss_ver);
+                                cdef_band_left(&mut lr_bak[bit][1], &band_u, band_ts[1], col, rows);
+                                cdef_band_left(&mut lr_bak[bit][2], &band_v, band_ts[1], col, rows);
+                            }
+                        }
 
                         let y_filter_active = !y_lossless && (y_pri_lvl != 0 || y_sec_lvl != 0);
                         let uv_filter_active = uv_lvl != 0 && have_chroma && !uv_lossless;
@@ -1523,7 +1553,7 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
                     let ccm = p.ccso_mask(sb256x, sbx, by);
                     let flag = ccm[0] | ((ccm[1] | ccm[2]) << 1);
                     let do_right = flag & !prev_flag;
-                    if do_right != 0 && (sbx + 1) * sbsz < p.bw {
+                    if !use_band && do_right != 0 && (sbx + 1) * sbsz < p.bw {
                         if do_right & BACKUP_2X8_Y != 0 {
                             cdef_backup2x8(
                                 &mut lr_bak[bit][0],
