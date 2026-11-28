@@ -3918,11 +3918,11 @@ pub(crate) fn reset_sb(
 ) {
     let y_start = (by & 63) as usize;
     let x_start = (bx & 127) as usize;
+    let (invalid_mv, no_ref) = (Mv::from_xy(INVALID_MV, 0), RefPair::from_pair(-1));
     for y in y_start..y_start + sbsz as usize {
-        for x in x_start..x_start + sbsz as usize {
-            let idx = y * 128 + x;
-            rt.r[idx].mv[0] = Mv::from_xy(INVALID_MV, 0);
-            rt.r[idx].reference = RefPair::from_pair(-1);
+        for b in &mut rt.r[y * 128 + x_start..][..sbsz as usize] {
+            b.mv[0] = invalid_mv;
+            b.reference = no_ref;
         }
     }
 

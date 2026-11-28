@@ -1444,9 +1444,9 @@ fn mhccp_pred_one_hbd(
 
 #[target_feature(enable = "avx2")]
 pub(crate) fn cfl_mhccp_pred_hbd_avx2(args: CflMhccpPredHbd<'_>) {
-    if !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha)
+    if !(8..=12).contains(&args.bitdepth)
         || args.w < 8
-        || args.bitdepth > 12
+        || !crate::cfl_dispatch::cfl_mhccp_coeffs_fit_fast_mul(&args.alpha, args.bitdepth)
     {
         crate::cfl_dispatch::cfl_mhccp_pred_hbd_scalar(args);
         return;

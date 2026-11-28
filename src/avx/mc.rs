@@ -736,77 +736,121 @@ fn fits_i16(f: &[i8; 8], rnd: i32) -> bool {
     255 * pos + rnd <= i16::MAX as i32 && 255 * neg >= i16::MIN as i32
 }
 
-/// The four tap pairs as `maddubs` byte-pair coefficients.
-#[inline(always)]
-fn pair_coeffs_u8(f: &[i8; 8]) -> [__m256i; 4] {
-    std::array::from_fn(|k| unsafe { _mm256_set1_epi16(pair_coeff(f[2 * k], f[2 * k + 1])) })
+/// The tap pairs a filter needs, with their coefficients ready for
+/// `maddubs` (byte pairs) or `madd` (word pairs).
+///
+/// Pairs start at tap 0 or, when both outer taps are zero, at tap 1; whichever
+/// leaves fewer non-zero pairs wins. So the 6-tap regular and smooth filters
+/// take three pairs and the 4-tap small-block filters two.
+#[derive(Clone, Copy)]
+struct TapPairs {
+    n: usize,
+    /// First tap of each pair.
+    at: [usize; 4],
+    c: [__m256i; 4],
 }
 
-/// The four tap pairs as `madd` word-pair coefficients.
-#[inline(always)]
-fn pair_coeffs_i16(f: &[i8; 8]) -> [__m256i; 4] {
-    std::array::from_fn(|k| unsafe {
-        _mm256_set1_epi32(((f[2 * k + 1] as u16 as i32) << 16) | f[2 * k] as u16 as i32)
-    })
+impl TapPairs {
+    #[inline(always)]
+    fn new(f: &[i8; 8], coeff: impl Fn(i8, i8) -> __m256i) -> Self {
+        let used = |start: usize| {
+            (start..7)
+                .step_by(2)
+                .filter(move |&t| f[t] != 0 || f[t + 1] != 0)
+        };
+        let start = if f[0] == 0 && f[7] == 0 && used(1).count() < used(0).count() {
+            1
+        } else {
+            0
+        };
+        let mut pairs = Self {
+            n: 0,
+            at: [0; 4],
+            c: [unsafe { _mm256_setzero_si256() }; 4],
+        };
+        for t in used(start) {
+            pairs.at[pairs.n] = t;
+            pairs.c[pairs.n] = coeff(f[t], f[t + 1]);
+            pairs.n += 1;
+        }
+        pairs
+    }
+
+    /// For 8-bit pixels: `maddubs` byte-pair coefficients.
+    #[inline(always)]
+    fn bytes(f: &[i8; 8]) -> Self {
+        Self::new(f, |a, b| unsafe { _mm256_set1_epi16(pair_coeff(a, b)) })
+    }
+
+    /// For 16-bit intermediates: `madd` word-pair coefficients.
+    #[inline(always)]
+    fn words(f: &[i8; 8]) -> Self {
+        Self::new(f, |a, b| unsafe {
+            _mm256_set1_epi32(((b as u16 as i32) << 16) | a as u16 as i32)
+        })
+    }
+
+    /// First and last tap with a non-zero coefficient among the pairs.
+    #[inline(always)]
+    fn span(&self) -> (usize, usize) {
+        (self.at[0], self.at[self.n.max(1) - 1] + 1)
+    }
 }
 
 /// Unrounded horizontal sums of 16 pixels; `p` addresses the pixel 3 left of
 /// the first one and 24 bytes are read.
 #[inline(always)]
-unsafe fn h16_s16(p: *const u8, c: &[__m256i; 4]) -> __m256i {
+unsafe fn h16_s16(p: *const u8, tp: &TapPairs) -> __m256i {
     unsafe {
         let s = _mm256_inserti128_si256::<1>(
             _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
             _mm_loadu_si128(p.add(8).cast()),
         );
-        let shuf01 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        // Bytes (x, x + 1) for the eight pixels of a lane; adding a pair's
+        // first tap selects its two taps.
+        let shuf = _mm256_broadcastsi128_si256(_mm_setr_epi8(
             0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8,
         ));
-        let two = _mm256_set1_epi8(2);
-        let shuf23 = _mm256_add_epi8(shuf01, two);
-        let shuf45 = _mm256_add_epi8(shuf23, two);
-        let shuf67 = _mm256_add_epi8(shuf45, two);
-        let p01 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(s, shuf01), c[0]);
-        let p23 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(s, shuf23), c[1]);
-        let p45 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(s, shuf45), c[2]);
-        let p67 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(s, shuf67), c[3]);
-        _mm256_add_epi16(_mm256_add_epi16(p01, p23), _mm256_add_epi16(p45, p67))
+        let mut sum = _mm256_setzero_si256();
+        for k in 0..tp.n {
+            let taps = _mm256_add_epi8(shuf, _mm256_set1_epi8(tp.at[k] as i8));
+            sum = _mm256_add_epi16(
+                sum,
+                _mm256_maddubs_epi16(_mm256_shuffle_epi8(s, taps), tp.c[k]),
+            );
+        }
+        sum
     }
 }
 
 /// Unrounded horizontal sums of 8 pixels; 16 bytes are read at `p`.
 #[inline(always)]
-unsafe fn h8_s16(p: *const u8, c: &[__m256i; 4]) -> __m128i {
+unsafe fn h8_s16(p: *const u8, tp: &TapPairs) -> __m128i {
     unsafe {
         let s = _mm_loadu_si128(p.cast());
-        let shuf01 = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
-        let two = _mm_set1_epi8(2);
-        let shuf23 = _mm_add_epi8(shuf01, two);
-        let shuf45 = _mm_add_epi8(shuf23, two);
-        let shuf67 = _mm_add_epi8(shuf45, two);
-        let c = c.map(|c| _mm256_castsi256_si128(c));
-        let p01 = _mm_maddubs_epi16(_mm_shuffle_epi8(s, shuf01), c[0]);
-        let p23 = _mm_maddubs_epi16(_mm_shuffle_epi8(s, shuf23), c[1]);
-        let p45 = _mm_maddubs_epi16(_mm_shuffle_epi8(s, shuf45), c[2]);
-        let p67 = _mm_maddubs_epi16(_mm_shuffle_epi8(s, shuf67), c[3]);
-        _mm_add_epi16(_mm_add_epi16(p01, p23), _mm_add_epi16(p45, p67))
+        let shuf = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
+        let mut sum = _mm_setzero_si128();
+        for k in 0..tp.n {
+            let taps = _mm_add_epi8(shuf, _mm_set1_epi8(tp.at[k] as i8));
+            let c = _mm256_castsi256_si128(tp.c[k]);
+            sum = _mm_add_epi16(sum, _mm_maddubs_epi16(_mm_shuffle_epi8(s, taps), c));
+        }
+        sum
     }
 }
 
 /// Unrounded vertical sums of 16 pixels; `p` addresses the centre row and
-/// rows -3..=4 are read, 16 bytes each. Pairs with zero taps are skipped.
+/// rows -3..=4 are read at most, 16 bytes each.
 #[inline(always)]
-unsafe fn v16_s16(p: *const u8, stride: isize, c: &[__m256i; 4], on: [bool; 4]) -> __m256i {
+unsafe fn v16_s16(p: *const u8, stride: isize, tp: &TapPairs) -> __m256i {
     unsafe {
         let mut sum = _mm256_setzero_si256();
-        for k in 0..4 {
-            if on[k] {
-                let r = p.offset((2 * k as isize - 3) * stride);
-                let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r.cast()));
-                let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r.offset(stride).cast()));
-                let pairs = _mm256_or_si256(a, _mm256_slli_epi16::<8>(b));
-                sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(pairs, c[k]));
-            }
+        for k in 0..tp.n {
+            let r = p.offset((tp.at[k] as isize - 3) * stride);
+            let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r.cast()));
+            let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r.offset(stride).cast()));
+            let pairs = _mm256_or_si256(a, _mm256_slli_epi16::<8>(b));
+            sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(pairs, tp.c[k]));
         }
         sum
     }
@@ -814,43 +858,38 @@ unsafe fn v16_s16(p: *const u8, stride: isize, c: &[__m256i; 4], on: [bool; 4]) 
 
 /// As `v16_s16` for 8 pixels, reading 8 bytes per row.
 #[inline(always)]
-unsafe fn v8_s16(p: *const u8, stride: isize, c: &[__m256i; 4], on: [bool; 4]) -> __m128i {
+unsafe fn v8_s16(p: *const u8, stride: isize, tp: &TapPairs) -> __m128i {
     unsafe {
         let mut sum = _mm_setzero_si128();
-        for k in 0..4 {
-            if on[k] {
-                let r = p.offset((2 * k as isize - 3) * stride);
-                let a = _mm_loadl_epi64(r.cast());
-                let b = _mm_loadl_epi64(r.offset(stride).cast());
-                let c = _mm256_castsi256_si128(c[k]);
-                sum = _mm_add_epi16(sum, _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), c));
-            }
+        for k in 0..tp.n {
+            let r = p.offset((tp.at[k] as isize - 3) * stride);
+            let a = _mm_loadl_epi64(r.cast());
+            let b = _mm_loadl_epi64(r.offset(stride).cast());
+            let c = _mm256_castsi256_si128(tp.c[k]);
+            sum = _mm_add_epi16(sum, _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), c));
         }
         sum
     }
 }
 
 /// Vertical 32-bit sums of 16 intermediate words, saturated back to words
-/// after rounding; `p` addresses the centre row, rows -3..=4 are read.
+/// after rounding; `p` addresses the centre row, rows -3..=4 are read at most.
 #[inline(always)]
 unsafe fn v16_mid(
     p: *const i16,
     stride: isize,
-    c: &[__m256i; 4],
-    on: [bool; 4],
+    tp: &TapPairs,
     rnd: __m256i,
     sh: __m128i,
 ) -> __m256i {
     unsafe {
         let (mut lo, mut hi) = (rnd, rnd);
-        for k in 0..4 {
-            if on[k] {
-                let r = p.offset((2 * k as isize - 3) * stride);
-                let a = _mm256_loadu_si256(r.cast());
-                let b = _mm256_loadu_si256(r.offset(stride).cast());
-                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), c[k]));
-                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), c[k]));
-            }
+        for k in 0..tp.n {
+            let r = p.offset((tp.at[k] as isize - 3) * stride);
+            let a = _mm256_loadu_si256(r.cast());
+            let b = _mm256_loadu_si256(r.offset(stride).cast());
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), tp.c[k]));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), tp.c[k]));
         }
         // Unpack and pack are both lane-local, so the pixel order is kept.
         _mm256_packs_epi32(_mm256_sra_epi32(lo, sh), _mm256_sra_epi32(hi, sh))
@@ -862,21 +901,18 @@ unsafe fn v16_mid(
 unsafe fn v8_mid(
     p: *const i16,
     stride: isize,
-    c: &[__m256i; 4],
-    on: [bool; 4],
+    tp: &TapPairs,
     rnd: __m256i,
     sh: __m128i,
 ) -> __m128i {
     unsafe {
         let mut sum = rnd;
-        for k in 0..4 {
-            if on[k] {
-                let r = p.offset((2 * k as isize - 3) * stride);
-                let a = _mm_loadu_si128(r.cast());
-                let b = _mm_loadu_si128(r.offset(stride).cast());
-                let pairs = _mm256_set_m128i(_mm_unpackhi_epi16(a, b), _mm_unpacklo_epi16(a, b));
-                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, c[k]));
-            }
+        for k in 0..tp.n {
+            let r = p.offset((tp.at[k] as isize - 3) * stride);
+            let a = _mm_loadu_si128(r.cast());
+            let b = _mm_loadu_si128(r.offset(stride).cast());
+            let pairs = _mm256_set_m128i(_mm_unpackhi_epi16(a, b), _mm_unpacklo_epi16(a, b));
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, tp.c[k]));
         }
         let v = _mm256_sra_epi32(sum, sh);
         _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
@@ -894,8 +930,7 @@ fn tap_row_u8<O: TapOut>(
     base: usize,
     stride: isize,
     f: &[i8; 8],
-    c: &[__m256i; 4],
-    on: [bool; 4],
+    tp: &TapPairs,
     rnd: i32,
     sh: i32,
 ) {
@@ -920,9 +955,9 @@ fn tap_row_u8<O: TapOut>(
             let p = src.as_ptr().add(base);
             while x + 16 <= w && last(x, 16) <= src.len() {
                 let v = if horizontal {
-                    h16_s16(p.add(x).sub(3), c)
+                    h16_s16(p.add(x).sub(3), tp)
                 } else {
-                    v16_s16(p.add(x), stride, c, on)
+                    v16_s16(p.add(x), stride, tp)
                 };
                 let v = _mm256_sra_epi16(_mm256_add_epi16(v, vrnd), vsh);
                 O::store16(dst.as_mut_ptr().add(x), v);
@@ -930,9 +965,9 @@ fn tap_row_u8<O: TapOut>(
             }
             while x < w && last(x, 8) <= src.len() {
                 let v = if horizontal {
-                    h8_s16(p.add(x).sub(3), c)
+                    h8_s16(p.add(x).sub(3), tp)
                 } else {
-                    v8_s16(p.add(x), stride, c, on)
+                    v8_s16(p.add(x), stride, tp)
                 };
                 let v = _mm_sra_epi16(_mm_add_epi16(v, _mm256_castsi256_si128(vrnd)), vsh);
                 if x + 8 <= w {
@@ -981,8 +1016,6 @@ fn tap8_u8_s16<O: TapOut>(
     r: TapRounding,
     mid_scratch: &mut [i16],
 ) -> bool {
-    let active =
-        |f: &[i8; 8]| -> [bool; 4] { std::array::from_fn(|k| f[2 * k] != 0 || f[2 * k + 1] != 0) };
     match (fh, fv) {
         (Some(fh), Some(fv)) => {
             let sh0 = bits - 4;
@@ -990,26 +1023,21 @@ fn tap8_u8_s16<O: TapOut>(
             if !fits_i16(&fh, rnd0) {
                 return false;
             }
-            let ch = pair_coeffs_u8(&fh);
+            let ph = TapPairs::bytes(&fh);
+            let pv = TapPairs::words(&fv);
             let tmp_h = h + 7;
             let mid_stride = w.next_multiple_of(16).max(64);
             let mid = &mut mid_scratch[..mid_stride * tmp_h];
+            // Output row y reads intermediate rows y + first ..= y + last of
+            // the vertical taps in use; the others are never needed.
+            let (first, last) = pv.span();
             for (y, mid_row) in mid.chunks_mut(mid_stride).enumerate() {
+                if y < first || y > h - 1 + last {
+                    continue;
+                }
                 let base = (src_off as isize + (y as isize - 3) * src_stride as isize) as usize;
-                tap_row_u8(
-                    &mut mid_row[..w],
-                    src,
-                    base,
-                    1,
-                    &fh,
-                    &ch,
-                    [true; 4],
-                    rnd0,
-                    sh0,
-                );
+                tap_row_u8(&mut mid_row[..w], src, base, 1, &fh, &ph, rnd0, sh0);
             }
-            let cv = pair_coeffs_i16(&fv);
-            let on = active(&fv);
             let vrnd = unsafe { _mm256_set1_epi32(r.hv.0) };
             let vsh = unsafe { _mm_cvtsi32_si128(r.hv.1) };
             let ms = mid_stride as isize;
@@ -1022,12 +1050,12 @@ fn tap8_u8_s16<O: TapOut>(
                     let p = mid.as_ptr().add((y + 3) * mid_stride);
                     let mut x = 0;
                     while x + 16 <= w {
-                        let v = v16_mid(p.add(x), ms, &cv, on, vrnd, vsh);
+                        let v = v16_mid(p.add(x), ms, &pv, vrnd, vsh);
                         O::store16(dst_row.as_mut_ptr().add(x), v);
                         x += 16;
                     }
                     while x < w {
-                        let v = v8_mid(p.add(x), ms, &cv, on, vrnd, vsh);
+                        let v = v8_mid(p.add(x), ms, &pv, vrnd, vsh);
                         if x + 8 <= w {
                             O::store8(dst_row.as_mut_ptr().add(x), v);
                             x += 8;
@@ -1045,12 +1073,11 @@ fn tap8_u8_s16<O: TapOut>(
             if !fits_i16(&f, rnd) {
                 return false;
             }
-            let c = pair_coeffs_u8(&f);
-            let on = active(&f);
+            let tp = TapPairs::bytes(&f);
             let stride = if horizontal { 1 } else { src_stride as isize };
             for (y, dst_row) in dst.chunks_mut(dst_stride).take(h).enumerate() {
                 let base = src_off + y * src_stride;
-                tap_row_u8(&mut dst_row[..w], src, base, stride, &f, &c, on, rnd, sh);
+                tap_row_u8(&mut dst_row[..w], src, base, stride, &f, &tp, rnd, sh);
             }
         }
         (None, None) => return false,

@@ -2096,11 +2096,12 @@ pub(crate) fn ipred_z1_8bpc_avx2(
     let a = angle & 511;
     if mrl_mul {
         let e_stride = (w + h) * 2 + mrl_idx * 3 + 1;
-        let mut tmp = [0u8; 64 * 64];
+        let mut scratch = crate::ipred::PredScratch::<u8>::new();
+        let tmp = scratch.rows(h);
         let base_angle = a | ANGLE_IS_LUMA;
         let first_angle = base_angle | ((mrl_idx as i32) << ANGLE_MRL_IDX_SHIFT);
         ipred_z1_8bpc_avx2(
-            tmp.as_mut_slice(),
+            &mut tmp[..],
             64,
             tl,
             o,
@@ -2123,13 +2124,14 @@ pub(crate) fn ipred_z1_8bpc_avx2(
             max_height,
             ibp_weights,
         );
-        avg_pred_8bpc_avx2(dst, stride, tmp.as_slice(), w, h);
+        avg_pred_8bpc_avx2(dst, stride, &tmp[..], w, h);
         return;
     }
     if enable_ibp {
         let angle_flags = angle & !(511 | ANGLE_IBP_FLAG);
         let mode_idx = (10 - (a >> 3)).min(6) as usize;
-        let mut tmp = [0u8; 64 * 64];
+        let mut scratch = crate::ipred::PredScratch::<u8>::new();
+        let tmp = scratch.rows(h);
         ipred_z1_8bpc_avx2(
             dst,
             stride,
@@ -2143,7 +2145,7 @@ pub(crate) fn ipred_z1_8bpc_avx2(
             ibp_weights,
         );
         ipred_z3_8bpc_avx2(
-            tmp.as_mut_slice(),
+            &mut tmp[..],
             64,
             tl,
             o,
@@ -2154,15 +2156,7 @@ pub(crate) fn ipred_z1_8bpc_avx2(
             max_height,
             ibp_weights,
         );
-        ibp_blend_8bpc_avx2(
-            dst,
-            stride,
-            tmp.as_slice(),
-            w,
-            h,
-            false,
-            &ibp_weights[mode_idx],
-        );
+        ibp_blend_8bpc_avx2(dst, stride, &tmp[..], w, h, false, &ibp_weights[mode_idx]);
         return;
     }
     let is_sm_t = angle & ANGLE_SMOOTH_TOP_EDGE_FLAG != 0;
@@ -2439,11 +2433,12 @@ pub(crate) fn ipred_z3_8bpc_avx2(
     let a = angle & 511;
     if mrl_mul {
         let e_stride = (w + h) * 2 + mrl_idx * 3 + 1;
-        let mut tmp = [0u8; 64 * 64];
+        let mut scratch = crate::ipred::PredScratch::<u8>::new();
+        let tmp = scratch.rows(h);
         let base_angle = a | ANGLE_IS_LUMA;
         let first_angle = base_angle | ((mrl_idx as i32) << ANGLE_MRL_IDX_SHIFT);
         ipred_z3_8bpc_avx2(
-            tmp.as_mut_slice(),
+            &mut tmp[..],
             64,
             tl,
             o,
@@ -2466,7 +2461,7 @@ pub(crate) fn ipred_z3_8bpc_avx2(
             max_height,
             ibp_weights,
         );
-        avg_pred_8bpc_avx2(dst, stride, tmp.as_slice(), w, h);
+        avg_pred_8bpc_avx2(dst, stride, &tmp[..], w, h);
         return;
     }
     if enable_ibp {
@@ -2486,7 +2481,8 @@ pub(crate) fn ipred_z3_8bpc_avx2(
         }
         let angle_flags = angle & !(511 | ANGLE_IBP_FLAG);
         let mode_idx = ((a - 183) >> 3).min(6) as usize;
-        let mut tmp = [0u8; 64 * 64];
+        let mut scratch = crate::ipred::PredScratch::<u8>::new();
+        let tmp = scratch.rows(h);
         ipred_z3_8bpc_avx2(
             dst,
             stride,
@@ -2500,7 +2496,7 @@ pub(crate) fn ipred_z3_8bpc_avx2(
             ibp_weights,
         );
         ipred_z1_8bpc_avx2(
-            tmp.as_mut_slice(),
+            &mut tmp[..],
             64,
             tl,
             o,
@@ -2511,15 +2507,7 @@ pub(crate) fn ipred_z3_8bpc_avx2(
             max_height,
             ibp_weights,
         );
-        ibp_blend_8bpc_avx2(
-            dst,
-            stride,
-            tmp.as_slice(),
-            w,
-            h,
-            true,
-            &ibp_weights[mode_idx],
-        );
+        ibp_blend_8bpc_avx2(dst, stride, &tmp[..], w, h, true, &ibp_weights[mode_idx]);
         return;
     }
     if h > 64 {
@@ -2974,11 +2962,12 @@ pub(crate) fn ipred_z2_8bpc_avx2(
     let a = angle & 511;
     if mrl_mul {
         let e_stride = (w + h) * 2 + mrl_idx * 3 + 1;
-        let mut tmp = [0u8; 64 * 64];
+        let mut scratch = crate::ipred::PredScratch::<u8>::new();
+        let tmp = scratch.rows(h);
         let base_angle = a | ANGLE_IS_LUMA;
         let first_angle = base_angle | ((mrl_idx as i32) << ANGLE_MRL_IDX_SHIFT);
         ipred_z2_8bpc_avx2(
-            tmp.as_mut_slice(),
+            &mut tmp[..],
             64,
             tl,
             o,
@@ -2999,7 +2988,7 @@ pub(crate) fn ipred_z2_8bpc_avx2(
             max_width,
             max_height,
         );
-        avg_pred_8bpc_avx2(dst, stride, tmp.as_slice(), w, h);
+        avg_pred_8bpc_avx2(dst, stride, &tmp[..], w, h);
         return;
     }
     let is_sm_l = angle & ANGLE_SMOOTH_LEFT_EDGE_FLAG != 0;

@@ -96,6 +96,7 @@ pub(crate) struct ExecContext {
     pub(crate) cdef_filter_hbd: cdef_dispatch::CdefFilterHbdFn,
     pub(crate) cdef_filter_shapes: [cdef_dispatch::CdefFilterShapeFn; 4],
     pub(crate) cdef_filter_hbd_shapes: [cdef_dispatch::CdefFilterHbdShapeFn; 4],
+    pub(crate) cdef_band_buffer: bool,
 
     pub(crate) deblock_thr_cache: &'static lf_mask::DeblockThrCache,
 
@@ -136,6 +137,8 @@ pub(crate) struct ExecContext {
     pub(crate) gdf_add_hbd: rowops_dispatch::GdfAddHbdFn,
     pub(crate) gdf_grad: rowops_dispatch::GdfGradFn,
     pub(crate) gdf_grad_hbd: rowops_dispatch::GdfGradHbdFn,
+    pub(crate) gdf_prep_unit_8bpc: Option<rowops_dispatch::GdfPrepUnitFn<u8>>,
+    pub(crate) gdf_prep_unit_hbd: Option<rowops_dispatch::GdfPrepUnitFn<u16>>,
     pub(crate) gdf_prep_row_8bpc: rowops_dispatch::GdfPrepRow8bpcFn,
     pub(crate) gdf_prep_row_hbd: rowops_dispatch::GdfPrepRowHbdFn,
     pub(crate) cctx_i16: rowops_dispatch::CctxI16Fn,
@@ -151,6 +154,7 @@ pub(crate) struct ExecContext {
     pub(crate) prep_bilin_8bpc: mc_dispatch::PrepBilin8bpcFn,
     pub(crate) put_8tap_8bpc: mc_dispatch::Put8tap8bpcFn,
     pub(crate) prep_8tap_8bpc: mc_dispatch::Prep8tap8bpcFn,
+    pub(crate) w_mask_8bpc: mc_dispatch::WMask8bpcFn,
     pub(crate) warp_8bpc: mc_dispatch::Warp8Fn,
     pub(crate) warp_t_8bpc: mc_dispatch::Warp8tFn,
     pub(crate) warp_hbd: mc_dispatch::WarpHbdFn,
@@ -231,6 +235,7 @@ impl ExecContext {
             cdef_filter_hbd: cdef_dispatch::resolve_cdef_filter_hbd(),
             cdef_filter_shapes: *cdef_dispatch::resolve_cdef_filter_shapes(),
             cdef_filter_hbd_shapes: *cdef_dispatch::resolve_cdef_filter_hbd_shapes(),
+            cdef_band_buffer: cdef_dispatch::resolve_cdef_band_buffer(),
 
             deblock_thr_cache: lf_mask::deblock_thr_cache(),
 
@@ -271,6 +276,8 @@ impl ExecContext {
             gdf_add_hbd: rowops_dispatch::resolve_gdf_add_hbd(),
             gdf_grad: rowops_dispatch::resolve_gdf_grad(),
             gdf_grad_hbd: rowops_dispatch::resolve_gdf_grad_hbd(),
+            gdf_prep_unit_8bpc: rowops_dispatch::resolve_gdf_prep_unit_8bpc(),
+            gdf_prep_unit_hbd: rowops_dispatch::resolve_gdf_prep_unit_hbd(),
             gdf_prep_row_8bpc: rowops_dispatch::resolve_gdf_prep_row_8bpc(),
             gdf_prep_row_hbd: rowops_dispatch::resolve_gdf_prep_row_hbd(),
             cctx_i16: rowops_dispatch::resolve_cctx_i16(),
@@ -286,6 +293,7 @@ impl ExecContext {
             prep_bilin_8bpc: mc_dispatch::resolve_prep_bilin_8bpc(),
             put_8tap_8bpc: mc_dispatch::resolve_put_8tap_8bpc(),
             prep_8tap_8bpc: mc_dispatch::resolve_prep_8tap_8bpc(),
+            w_mask_8bpc: mc_dispatch::resolve_w_mask_8bpc(),
             warp_8bpc: mc_dispatch::resolve_warp_8bpc(),
             warp_t_8bpc: mc_dispatch::resolve_warp_t_8bpc(),
             warp_hbd: mc_dispatch::resolve_warp_hbd(),

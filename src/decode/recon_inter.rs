@@ -1732,13 +1732,89 @@ pub(crate) fn inter_emu_edge_8bpc<BD: crate::pixel::BitDepth>(
     x: i32,
     y: i32,
 ) {
+    // Per row: `left` columns repeat source column 0, then a run copied from
+    // the source, then the rest repeat the last source column. Reads past the
+    // end of `src` (a reference smaller than its declared size) give the
+    // default pixel, as a per-pixel `get` would.
+    let last_col = iw.saturating_sub(1);
+    let last_row = ih.saturating_sub(1);
+    let left = (-(x as i64)).clamp(0, bw as i64) as usize;
+    let right = (last_col as i64 + 1 - x as i64).clamp(left as i64, bw as i64) as usize;
     for dy in 0..bh {
-        let ay = ((y + dy as i32).max(0) as usize).min(ih.saturating_sub(1));
-        let drow = dy * dst_stride;
+        let ay = ((y + dy as i32).max(0) as usize).min(last_row);
         let srow = ay * src_stride;
-        for dx in 0..bw {
-            let ax = ((x + dx as i32).max(0) as usize).min(iw.saturating_sub(1));
-            dst[drow + dx] = src.get(srow + ax).copied().unwrap_or_default();
+        let px = |col: usize| src.get(srow + col).copied().unwrap_or_default();
+        let drow = &mut dst[dy * dst_stride..][..bw];
+        drow[..left].fill(px(0));
+        if left < right {
+            let start = (srow + (x + left as i32) as usize).min(src.len());
+            let avail = (src.len() - start).min(right - left);
+            drow[left..left + avail].copy_from_slice(&src[start..start + avail]);
+            drow[left + avail..right].fill(BD::Pixel::default());
+        }
+        drow[right..].fill(px(last_col));
+    }
+}
+
+#[cfg(test)]
+mod emu_edge_tests {
+    use super::inter_emu_edge_8bpc;
+    use crate::pixel::BitDepth8;
+
+    /// The per-pixel definition the row-wise version must reproduce.
+    #[allow(clippy::too_many_arguments)]
+    fn per_pixel(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        src_stride: usize,
+        bw: usize,
+        bh: usize,
+        iw: usize,
+        ih: usize,
+        x: i32,
+        y: i32,
+    ) {
+        for dy in 0..bh {
+            let ay = ((y + dy as i32).max(0) as usize).min(ih.saturating_sub(1));
+            for dx in 0..bw {
+                let ax = ((x + dx as i32).max(0) as usize).min(iw.saturating_sub(1));
+                dst[dy * dst_stride + dx] =
+                    src.get(ay * src_stride + ax).copied().unwrap_or_default();
+            }
+        }
+    }
+
+    #[test]
+    fn row_wise_matches_per_pixel() {
+        let mut seed = 0x0e3d_6e11u32;
+        let mut r = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for iter in 0..20_000 {
+            let (iw, ih) = (r(40) as usize, r(40) as usize);
+            let src_stride = iw + r(4) as usize;
+            // Sometimes shorter than the declared picture.
+            let full = src_stride * ih;
+            let len = if iter % 5 == 0 {
+                r(full as u32 + 1) as usize
+            } else {
+                full
+            };
+            let src: Vec<u8> = (0..len).map(|_| 1 + r(255) as u8).collect();
+            let (bw, bh) = (1 + r(24) as usize, 1 + r(24) as usize);
+            let dst_stride = bw + r(3) as usize;
+            let (x, y) = (r(120) as i32 - 60, r(120) as i32 - 60);
+            let (mut d0, mut d1) = (vec![0u8; dst_stride * bh], vec![0u8; dst_stride * bh]);
+            per_pixel(&mut d0, dst_stride, &src, src_stride, bw, bh, iw, ih, x, y);
+            inter_emu_edge_8bpc::<BitDepth8>(
+                &mut d1, dst_stride, &src, src_stride, bw, bh, iw, ih, x, y,
+            );
+            assert_eq!(
+                d0, d1,
+                "iter {iter} {bw}x{bh} at {x},{y} in {iw}x{ih} len {len}"
+            );
         }
     }
 }

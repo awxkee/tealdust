@@ -1338,6 +1338,64 @@ pub(crate) fn resolve_gdf_prep_row_hbd() -> GdfPrepRowHbdFn {
     }
 }
 
+/// Unit-level GDF prep, the whole stripe in one call: dst, dst stride, plane,
+/// plane offset, plane stride, left columns, top rows and offset, bottom rows
+/// and offset, width, height, reference index, qp index, edge flags and the
+/// shift that brings samples to 10 bits.
+pub(crate) type GdfPrepUnitFn<P> = unsafe fn(
+    &mut [i8],
+    usize,
+    &[P],
+    usize,
+    usize,
+    &[[P; 6]],
+    &[P],
+    usize,
+    &[P],
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    u8,
+    u32,
+);
+
+/// The unit-level GDF prep kernel for 8-bit planes, where one exists;
+/// otherwise the stripe is prepared row by row.
+#[inline]
+pub(crate) fn resolve_gdf_prep_unit_8bpc() -> Option<GdfPrepUnitFn<u8>> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(crate::neon::gdf_prep_unit_neon::<u8> as GdfPrepUnitFn<u8>)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") {
+            return Some(crate::avx::gdf_prep_unit_avx2::<u8> as GdfPrepUnitFn<u8>);
+        }
+        None
+    }
+}
+
+/// As [`resolve_gdf_prep_unit_8bpc`] for 10- and 12-bit planes.
+#[inline]
+pub(crate) fn resolve_gdf_prep_unit_hbd() -> Option<GdfPrepUnitFn<u16>> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(crate::neon::gdf_prep_unit_neon::<u16> as GdfPrepUnitFn<u16>)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        if std::is_x86_feature_detected!("avx2") {
+            return Some(crate::avx::gdf_prep_unit_avx2::<u16> as GdfPrepUnitFn<u16>);
+        }
+        None
+    }
+}
+
 pub(crate) type CctxI16Fn = unsafe fn(&mut [i16], &mut [i16], i32, i32, usize, i32, i32);
 
 pub(crate) fn cctx_row_i16_scalar(

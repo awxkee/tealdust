@@ -419,22 +419,6 @@ fn coeff_pair_s16(a: i8, b: i8) -> int16x8_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn madd_i16x8_pair_s32(
-    lo: int32x4_t,
-    hi: int32x4_t,
-    a: int16x8_t,
-    b: int16x8_t,
-    c0: i16,
-    c1: i16,
-) -> (int32x4_t, int32x4_t) {
-    (
-        vmlal_n_s16(vmlal_n_s16(lo, vget_low_s16(a), c0), vget_low_s16(b), c1),
-        vmlal_n_s16(vmlal_n_s16(hi, vget_high_s16(a), c0), vget_high_s16(b), c1),
-    )
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
 #[allow(clippy::neg_multiply)]
 fn filter_u8x8_v(src: &[u8], base: usize, stride: isize, f: &[i8; 8]) -> (int32x4_t, int32x4_t) {
     let mut lo = vdupq_n_s32(0);
@@ -528,6 +512,22 @@ fn filter_u8x16(
     } else {
         filter_u8x16_v(src, base, stride, f)
     }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn madd_i16x8_pair_s32(
+    lo: int32x4_t,
+    hi: int32x4_t,
+    a: int16x8_t,
+    b: int16x8_t,
+    c0: i16,
+    c1: i16,
+) -> (int32x4_t, int32x4_t) {
+    (
+        vmlal_n_s16(vmlal_n_s16(lo, vget_low_s16(a), c0), vget_low_s16(b), c1),
+        vmlal_n_s16(vmlal_n_s16(hi, vget_high_s16(a), c0), vget_high_s16(b), c1),
+    )
 }
 
 #[inline]
@@ -855,7 +855,16 @@ fn tap8_u8_s16<O: TapOut>(
             let tmp_h = h + 7;
             let mid_stride = w.next_multiple_of(16).max(64);
             let mid = &mut mid_scratch[..mid_stride * tmp_h];
+            // `filter_i16x8_8tap` reads the two rows of every tap pair with a
+            // non-zero coefficient; the intermediate rows outside that span
+            // are never needed.
+            let used = |k: &usize| fv[*k] != 0 || fv[*k + 1] != 0;
+            let first = (0..8).step_by(2).find(used).unwrap_or(0);
+            let last = (0..8).step_by(2).rev().find(used).unwrap_or(6) + 1;
             for (y, mid_row) in mid.chunks_mut(mid_stride).enumerate() {
+                if y < first || y > h - 1 + last {
+                    continue;
+                }
                 let base = (src_off as isize + (y as isize - 3) * src_stride as isize) as usize;
                 tap_row_u8(&mut mid_row[..w], src, base, 1, &fh, rnd0, sh0);
             }
@@ -1254,6 +1263,103 @@ pub(crate) fn prep_8tap_8bpc_neon(
 #[target_feature(enable = "neon")]
 fn round_s32_warp(v: int32x4_t, rnd: i32, shift: i32) -> int32x4_t {
     vshlq_s32(vaddq_s32(v, vdupq_n_s32(rnd)), vdupq_n_s32(-shift))
+}
+
+/// 8-bit `w_mask`: blends two prepared predictions with a weight derived from
+/// their difference and writes that weight (subsampled as the chroma layout
+/// asks) to `mask`. Matches `mc::w_mask_8bpc`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+pub(crate) fn w_mask_8bpc_neon(
+    dst: &mut [u8],
+    dst_stride: usize,
+    tmp1: &[i16],
+    tmp2: &[i16],
+    w: usize,
+    h: usize,
+    mask: &mut [u8],
+    mask_stride: usize,
+    sign: i32,
+    ss_hor: bool,
+    ss_ver: bool,
+) {
+    if w < 8 || !w.is_multiple_of(8) {
+        return crate::mc::w_mask_8bpc(
+            dst,
+            dst_stride,
+            tmp1,
+            tmp2,
+            w,
+            h,
+            mask,
+            mask_stride,
+            sign,
+            ss_hor,
+            ss_ver,
+        );
+    }
+    let mask_w = if ss_hor { w / 2 } else { w };
+    for row in 0..h {
+        let t1 = &tmp1[row * w..][..w];
+        let t2 = &tmp2[row * w..][..w];
+        let d = &mut dst[row * dst_stride..][..w];
+        let mask_row = if ss_ver { row / 2 } else { row };
+        let mk = &mut mask[mask_row * mask_stride..][..mask_w];
+        // 4:2:0 folds the odd row into the sums the even row left behind.
+        let fold = ss_ver && row & 1 != 0;
+
+        for x in (0..w).step_by(8) {
+            let (a, b) = unsafe {
+                (
+                    vld1q_s16(t1[x..x + 8].as_ptr()),
+                    vld1q_s16(t2[x..x + 8].as_ptr()),
+                )
+            };
+            // m = min(38 + ((|a - b| + 8) >> 8), 64)
+            let adiff = vreinterpretq_u16_s16(vabdq_s16(a, b));
+            let m = vminq_u16(
+                vaddq_u16(
+                    vshrq_n_u16::<8>(vaddq_u16(adiff, vdupq_n_u16(8))),
+                    vdupq_n_u16(38),
+                ),
+                vdupq_n_u16(64),
+            );
+            let ms = vreinterpretq_s16_u16(m);
+            let inv = vsubq_s16(vdupq_n_s16(64), ms);
+            // (a * m + b * (64 - m) + 512) >> 10
+            let lo = vmlal_s16(
+                vmull_s16(vget_low_s16(a), vget_low_s16(ms)),
+                vget_low_s16(b),
+                vget_low_s16(inv),
+            );
+            let hi = vmlal_high_s16(vmull_high_s16(a, ms), b, inv);
+            let px = vcombine_s16(vqrshrn_n_s32::<10>(lo), vqrshrn_n_s32::<10>(hi));
+            unsafe { vst1_u8(d[x..x + 8].as_mut_ptr(), vqmovun_s16(px)) };
+
+            if !ss_hor {
+                unsafe { vst1_u8(mk[x..x + 8].as_mut_ptr(), vmovn_u16(m)) };
+            } else {
+                // m + n of each pixel pair.
+                let pair = vpaddlq_u16(m);
+                let out = &mut mk[x / 2..x / 2 + 4];
+                let v = if fold {
+                    let prev = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+                    let prev = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(prev as u64))));
+                    vshrq_n_u32::<2>(vaddq_u32(
+                        vaddq_u32(pair, prev),
+                        vdupq_n_u32((2 - sign) as u32),
+                    ))
+                } else if ss_ver {
+                    pair
+                } else {
+                    vshrq_n_u32::<1>(vaddq_u32(pair, vdupq_n_u32((1 - sign) as u32)))
+                };
+                let bytes = vmovn_u16(vcombine_u16(vmovn_u32(v), vdup_n_u16(0)));
+                let packed = vget_lane_u32::<0>(vreinterpret_u32_u8(bytes));
+                out.copy_from_slice(&packed.to_le_bytes());
+            }
+        }
+    }
 }
 
 /// Tap `t` of the eight per-pixel warp filters at `pos + x * step`, as one
