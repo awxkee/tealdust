@@ -264,6 +264,8 @@ pub(crate) struct DecoderContext {
     pub(crate) olk_co_vcl_refresh: [i16; 8],
 
     pub(crate) refs: [RefState; 8],
+    /// Slots a RAS frame made invalid as references until they are refreshed.
+    pub(crate) invalid_refs: u8,
 
     pub(crate) content_light: Option<ContentLightLevel>,
     pub(crate) mastering_display: Option<MasteringDisplay>,

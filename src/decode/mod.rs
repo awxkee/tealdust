@@ -31,7 +31,7 @@ use crate::env::BlockContext;
 use crate::headers::{AdaptiveBoolean, FrameHeader, MAX_SEGMENTS, RestorationType};
 use crate::internal::{LoopFilterState, NsWienerBank, ScalableMotionParams};
 use crate::intops::{imax, imin};
-use crate::levels::{Av2Block, BlockSize, Mv, RefPair, TIP_FRAME};
+use crate::levels::{Av2Block, BlockPartition, BlockSize, Mv, RefPair, TIP_FRAME};
 
 use crate::msac::{MsacBackend, MsacReader};
 
@@ -104,8 +104,16 @@ pub fn compute_gdf_ref_dst_idx(frame_hdr: &FrameHeader, absrefdist: &[u8; 7]) ->
     if !is_inter_or_switch {
         return 0;
     }
+    // The references of a restricted switch frame have no usable distance.
+    let restricted =
+        frame_hdr.frame_type == crate::headers::FrameType::Switch && frame_hdr.restricted_prediction_switch != 0;
+    let n_refs = if restricted {
+        0
+    } else {
+        imin(frame_hdr.n_ref_frames as i32, 2)
+    };
     let mut max_dist = 0i32;
-    for i in 0..imin(frame_hdr.n_ref_frames as i32, 2) as usize {
+    for i in 0..n_refs as usize {
         max_dist = imax(max_dist, absrefdist[i] as i32);
     }
     static REF_DST_IDX_TBL: [i32; 12] = [5, 1, 2, 3, 3, 3, 4, 4, 4, 4, 4, 5];
@@ -417,6 +425,8 @@ pub struct SbFrameInfo {
     pub ss_ver: i32,
     pub ss_hor: i32,
     pub root_bs: BlockSize,
+    pub allow_global_intrabc: bool,
+    pub allow_local_intrabc: bool,
     pub is_inter_or_switch: bool,
     pub sdp: bool,
     pub ext_sdp: bool,
@@ -642,6 +652,8 @@ impl SbFrameInfo {
             ss_ver: seq_hdr.ss_ver as i32,
             ss_hor: seq_hdr.ss_hor as i32,
             root_bs,
+            allow_global_intrabc: frame_hdr.allow_global_intrabc != 0,
+            allow_local_intrabc: frame_hdr.allow_local_intrabc != 0,
             is_inter_or_switch: frame_hdr.is_inter_or_switch(),
             sdp: seq_hdr.sdp,
             ext_sdp: seq_hdr.ext_sdp,
@@ -1066,6 +1078,9 @@ impl SbReplayStore {
 /// 64x64 grid of decoded luma tx blocks for top-right / bottom-left availability.
 pub struct ReconScratch {
     pub is_coded: [[u64; 64]; 2],
+    /// Partition of the current superblock root (luma tree), which decides the
+    /// coding order of its quadrants for the IntraBC reference area.
+    pub(crate) ibc_root_bp: BlockPartition,
     /// SDP semi-decoupled partitioning: when the luma-only tree decodes a block
     /// it records its intra direction mode (and FSC flag) into this 16x16 map
     /// (indexed `(by & 15) * 16 + (bx & 15)`), which the chroma-only tree reads
@@ -1171,6 +1186,7 @@ impl Default for ReconScratch {
     fn default() -> Self {
         Self {
             is_coded: [[0u64; 64]; 2],
+            ibc_root_bp: BlockPartition::Invalid,
             luma_intra_dir_mode_map: [0u8; 256],
             luma_fsc_map: [0u8; 256],
             chroma_cf8: Vec::new(),
@@ -1553,9 +1569,26 @@ pub(crate) fn clear_thread_local_decode_scratch() {
     FILTER_CCSO_TMP.with(|tmp| {
         *tmp.borrow_mut() = (Vec::new(), Vec::new());
     });
+    // Transforms expect zeroed coefficients and only zero what they consume, so
+    // a block abandoned halfway would leak into the next one.
+    CF_SCRATCH_8.with(|cf| cf.borrow_mut().fill(0));
+    CF_SCRATCH_16.with(|cf| cf.borrow_mut().fill(0));
     refmvs::clear_thread_local_tmvs_scratch();
     crate::pixel::clear_emu_pools();
 }
+
+/// Runs one thread's share of a dispatch whose threads wait for each other's
+/// progress. A panic there would leave the others waiting forever for work that
+/// never completes, so it is reported through `failed` (which every waiting
+/// loop polls) instead of being propagated, and this thread's scratch is reset.
+pub(crate) fn run_or_flag(failed: &std::sync::atomic::AtomicBool, body: impl FnOnce()) {
+    if let Err(payload) = crate::mtpool::catch_panic(body) {
+        failed.store(true, std::sync::atomic::Ordering::Release);
+        crate::mtpool::drop_panic_payload(payload);
+        clear_thread_local_decode_scratch();
+    }
+}
+
 /// Mutable reconstruction borrows bundled so only one new param threads through
 /// decode_sb's recursion (Rust auto-reborrows &mut ReconCtx at each call).
 pub struct ReconCtx<'a, 'f, BD: BitDepth> {
@@ -2853,7 +2886,17 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
     // tiles start, so it needs the frame-wide projection layout. The serial
     // path keeps the rolling window and projects row by row.
     let tmvs_frame_wide = par_dispatch && is_inter_or_switch && frame_hdr.use_ref_frame_mvs != 0;
+    // TIP-output frames have no blocks to use the MV trajectories.
+    let mv_traj = seq_hdr.mv_traj && frame_hdr.tip.frame_mode != 2;
     if refmvs_active {
+        let mut inter_mask = 0u8;
+        for (i, r) in refp.iter().enumerate().take(frame_hdr.n_ref_frames as usize) {
+            let inter = r
+                .frame_hdr
+                .as_ref()
+                .is_some_and(|h| h.frame_type == crate::headers::FrameType::Inter);
+            inter_mask |= (inter as u8) << i;
+        }
         refmvs::init_frame(
             rf,
             seq_hdr,
@@ -2861,6 +2904,7 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
             refpoc,
             refrefpoc,
             refcnt,
+            inter_mask,
             ref_mvs,
             false,
             tmvs_frame_wide,
@@ -2976,7 +3020,7 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
                         rf,
                         &tmvs_rows,
                         bw >> 1,
-                        seq_hdr.mv_traj,
+                        mv_traj,
                         frame_hdr.tip.frame_mode,
                         seq_hdr.tip_hole_fill,
                         frame_hdr.tmvp_sample_step as i32,
@@ -3348,7 +3392,7 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
                         row_prog[t][r].store(k, std::sync::atomic::Ordering::Release);
                     };
                     <$Coef as DecodeCoeff>::with_cf_scratch(|cf| {
-                        WORKER_SCRATCH.with(|ws_cell| {
+                        let ok = WORKER_SCRATCH.with(|ws_cell| {
                             let mut ws_guard = ws_cell.borrow_mut();
                             let ws = ws_guard.get_or_insert_with(|| {
                                 DecodeWorkerScratch::new(rf_rp_stride.max(1) as usize, bw, bh)
@@ -3411,7 +3455,11 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
                                 )
                                 .is_ok()
                             })
-                        })
+                        });
+                        if !ok {
+                            cf.fill(<$Coef as crate::pixel::Coeff>::ZERO);
+                        }
+                        ok
                     })
                 };
                 // Claim and reconstruct the next row of some tile, if one is
@@ -3499,7 +3547,7 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
                 let worker_seq = std::sync::atomic::AtomicUsize::new(0);
                 let worker_seq = &worker_seq;
 
-                let worker = || {
+                let decode_worker = || {
                     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
                     let worker_id = worker_seq.fetch_add(1, Relaxed);
                     // Tiles are only ever claimed until finished, so a thread
@@ -3718,6 +3766,7 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
                         filter_loop();
                     }
                 };
+                let worker = || run_or_flag(got_err, decode_worker);
                 if n_workers == 1 {
                     worker();
                 } else {
@@ -3876,7 +3925,7 @@ fn decode_frame_main_inner<const UPDATE_CDF: bool, B: MsacBackend<UPDATE_CDF>>(
                                         bw >> 1,
                                         by >> 1,
                                         by_end,
-                                        seq_hdr.mv_traj,
+                                        mv_traj,
                                         frame_hdr.tip.frame_mode,
                                         seq_hdr.tip_hole_fill,
                                         frame_hdr.tmvp_sample_step as i32,
@@ -4203,9 +4252,14 @@ pub fn submit_frame(
     n_tc: i32,
 ) -> Result<(), TealdustError> {
     let mut fc = std::mem::take(&mut c.fc);
-    let r = submit_frame_inner(c, &mut fc, n_tc);
+    // Report a panic as a decode error, as the worker threads do. The decoder
+    // flushes itself after any error, so no half-updated state is reused.
+    let r = crate::mtpool::catch_panic(|| submit_frame_inner(c, &mut fc, n_tc));
     c.fc = fc;
-    r
+    r.unwrap_or_else(|payload| {
+        crate::mtpool::drop_panic_payload(payload);
+        Err(TealdustError::InvalidTileData)
+    })
 }
 
 fn submit_frame_inner(
@@ -4285,7 +4339,15 @@ fn submit_frame_inner(
     // ignores the scale, so global warp stays allowed on them.
     let mut ref_coded_width = [0i32; 7];
     if is_inter_or_switch {
-        for i in 0..7 {
+        // Only the frame's own refs; an unused slot 0 may be empty or have
+        // another size.
+        let n_refs = (frame_hdr.n_ref_frames as usize).min(7);
+        for i in n_refs..7 {
+            fc.refp[i] = Default::default();
+            fc.svc[i] = Default::default();
+            fc.gmv_warp_allowed[i] = 0;
+        }
+        for i in 0..n_refs {
             let refidx = usize::try_from(frame_hdr.refidx[i])
                 .ok()
                 .filter(|&idx| idx < c.refs.len())
@@ -4425,16 +4487,21 @@ fn submit_frame_inner(
             fc.refpoc = [0; 7];
         }
         if frame_hdr.use_ref_frame_mvs != 0 {
-            let bw = ((frame_hdr.width + 7) >> 3) << 1;
-            let bh = ((frame_hdr.height + 7) >> 3) << 1;
-            for i in 0..7 {
+            let n_refs = (frame_hdr.n_ref_frames as usize).min(7);
+            for i in n_refs..7 {
+                fc.ref_mvs[i] = None;
+                fc.refcnt[i] = 0;
+            }
+            for i in 0..n_refs {
                 let refidx = usize::try_from(frame_hdr.refidx[i])
                     .ok()
                     .filter(|&idx| idx < c.refs.len())
                     .ok_or(TealdustError::InvalidReferenceFrame)?;
-                let ref_w = ((ref_coded_width[i] + 7) >> 3) << 1;
-                let ref_h = ((fc.refp[i].pic.as_ref().map(|p| p.p.h).unwrap_or(0) + 7) >> 3) << 1;
-                if c.refs[refidx].refmvs.is_some() && ref_w == bw && ref_h == bh {
+                // AVM is_ref_motion_field_eligible_by_frame_size: equal frame
+                // sizes, not only equal 8-pixel aligned ones.
+                let same_size = ref_coded_width[i] == frame_hdr.width
+                    && fc.refp[i].pic.as_ref().map(|p| p.p.h) == Some(frame_hdr.height);
+                if c.refs[refidx].refmvs.is_some() && same_size {
                     fc.ref_mvs[i] = c.refs[refidx].refmvs.clone();
                 } else {
                     fc.ref_mvs[i] = None;
@@ -4546,6 +4613,7 @@ fn submit_frame_inner(
         ))),
     };
     let refresh = frame_hdr.refresh_frame_flags;
+    c.invalid_refs &= !refresh;
     // AVM av2_frame_clears_multiple_inserted_in_one: a key or S-frame that
     // refreshes several slots is stored only in the first; the others are
     // cleared (emptied after their pending output).
@@ -4868,5 +4936,40 @@ mod parallel_filter_schedule_tests {
 
         progress[1].store(2, std::sync::atomic::Ordering::Release);
         assert!(parallel_tiles_complete(&progress, &totals));
+    }
+}
+
+#[cfg(test)]
+mod worker_panic_tests {
+    use super::run_or_flag;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A thread waiting for a panicked thread's progress is released through the
+    // error flag, and the pool stays usable.
+    #[test]
+    fn panicking_worker_releases_waiting_threads() {
+        let pool = crate::mtpool::ThreadPool::new(3);
+        let caller = std::thread::current().id();
+        for panic_on_caller in [false, true] {
+            let failed = AtomicBool::new(false);
+            let claimed = AtomicBool::new(false);
+            let started = Barrier::new(4);
+            let job = || {
+                run_or_flag(&failed, || {
+                    started.wait();
+                    let on_caller = std::thread::current().id() == caller;
+                    if on_caller == panic_on_caller && !claimed.swap(true, Ordering::Relaxed) {
+                        panic!("injected worker panic");
+                    }
+                    while !failed.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            pool.run(4, &job);
+            assert!(failed.load(Ordering::Relaxed));
+        }
+        pool.run(4, &|| {});
     }
 }

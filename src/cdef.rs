@@ -187,12 +187,34 @@ pub(crate) fn adjust_strength(strength: i32, var: u32) -> i32 {
 }
 
 /// A `CDEF_DIRECTIONS` offset (row * 12 + col) re-expressed for `stride`.
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(crate) fn cdef_dir_offset(v: i8, stride: usize) -> isize {
     let v = v as isize;
-    let dy = (v + 30).div_euclid(12) - 2;
-    dy * stride as isize + (v - 12 * dy)
+    // Each tap is 12*dy + dx with |dx|, |dy| <= 2. Multiplying by 5
+    // gives 64*dy + (5*dx - 4*dy), whose error is at most 18.
+    let dy = (5 * v + 32) >> 6;
+    v + dy * (stride as isize - 12)
+}
+
+/// Pre-split the stride-12 tap offsets so the inner loop only needs
+/// one multiply and add to address a tap in a wider band.
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[inline(always)]
+pub(crate) fn cdef_band_tap(dir: usize, k: usize, stride: usize) -> isize {
+    static STEPS: [[(i8, i8); 2]; 12] = {
+        let mut steps = [[(0, 0); 2]; 12];
+        let mut i = 0;
+        while i < 24 {
+            let v = CDEF_DIRECTIONS[i / 2][i % 2];
+            let dy = (v + 6).div_euclid(12);
+            steps[i / 2][i % 2] = (dy, v - 12 * dy);
+            i += 1;
+        }
+        steps
+    };
+    let (dy, dx) = STEPS[dir][k];
+    dy as isize * stride as isize + dx as isize
 }
 
 /// Columns of padding on each side of a band buffer row; the left two hold
@@ -228,6 +250,70 @@ fn cdef_fill_band<P: Pixel>(
         row(h + 2, bottom);
         row(h + 3, &bottom[src_stride..]);
     }
+}
+
+/// Check the whole N×N footprint, including the two-pixel border.
+/// All filter differences are zero when every sample matches.
+#[inline]
+fn cdef_band_uniform<const N: usize>(band: &[i16], stride: usize, o: usize) -> bool {
+    let start = o - 2 * stride - 2;
+    let value = band[o];
+    let rows = &band[start..];
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+
+        // Luma band rows have room for a full AVX2 load. Only the first
+        // twelve samples are part of this block's footprint.
+        #[target_feature(enable = "avx2")]
+        fn luma(rows: &[i16], stride: usize, value: i16) -> bool {
+            assert!(rows.len() >= 16 && stride <= (rows.len() - 16) / 11);
+            let px = _mm256_set1_epi16(value);
+            let matches = |r: usize| {
+                // SAFETY: the bound above covers all 16 lanes of rows 0..12.
+                let v = unsafe { _mm256_loadu_si256(rows.as_ptr().add(r * stride).cast()) };
+                _mm256_cmpeq_epi16(v, px)
+            };
+            let equal = |m| _mm256_movemask_epi8(m) & 0xffffff == 0xffffff;
+            if !equal(matches(0)) {
+                return false;
+            }
+            let mut same = matches(1);
+            for r in 2..12 {
+                same = _mm256_and_si256(same, matches(r));
+            }
+            equal(same)
+        }
+
+        if N == 12
+            && rows.len() >= 16
+            && stride <= (rows.len() - 16) / 11
+            && std::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: checked AVX2 above.
+            return unsafe { luma(rows, stride, value) };
+        }
+        if N == 8 {
+            assert!(rows.len() >= 8 && stride <= (rows.len() - 8) / 7);
+            // SAFETY: SSE2 is baseline on x86-64 and each row contains eight samples.
+            unsafe {
+                let px = _mm_set1_epi16(value);
+                let matches = |r: usize| {
+                    let v = _mm_loadu_si128(rows.as_ptr().add(r * stride).cast());
+                    _mm_cmpeq_epi16(v, px)
+                };
+                if _mm_movemask_epi8(matches(0)) != 0xffff {
+                    return false;
+                }
+                let mut same = matches(1);
+                for r in 2..8 {
+                    same = _mm_and_si128(same, matches(r));
+                }
+                return _mm_movemask_epi8(same) == 0xffff;
+            }
+        }
+    }
+    (0..N).all(|r| rows[r * stride..][..N] == [value; N])
 }
 
 /// Filters one block whose bordered pre-CDEF pixels already sit in `tmp`
@@ -1384,8 +1470,15 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
                         let need_dir = (y_pri_lvl != 0 && y_filter_active)
                             || (uv_pri_lvl != 0 && uv_filter_active);
 
+                        // Interior blocks still hold the pre-filter pixels. For
+                        // constant luma all directions tie, so chroma uses dir 0.
+                        let flat_y = cfg!(target_arch = "x86_64")
+                            && from_band
+                            && (y_filter_active || need_dir)
+                            && cdef_band_uniform::<12>(&band_y, band_ts[0], band_o_y);
+                        let y_filter_active = y_filter_active && !flat_y;
                         let mut variance = 0u32;
-                        let dir = if need_dir {
+                        let dir = if need_dir && !flat_y {
                             cdef_find_dir_bd(bd, exec, &y[b_y..], y_ls, &mut variance) as usize
                         } else {
                             0
@@ -1469,6 +1562,13 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
                             let top_col_uv = (bx as usize * 4) >> ss_hor;
                             if from_band {
                                 for (dst, band) in [(&mut *u, &band_u), (&mut *v, &band_v)] {
+                                    if cfg!(target_arch = "x86_64")
+                                        && cw == 4
+                                        && ch == 4
+                                        && cdef_band_uniform::<8>(band, band_ts[1], band_o_uv)
+                                    {
+                                        continue;
+                                    }
                                     cdef_filter_from_tmp(
                                         bd,
                                         exec,
@@ -1646,6 +1746,81 @@ pub(crate) fn cdef_brow<BD: BitDepth>(
             edge_top = CDEF_HAVE_TOP;
             let _ = by_idx;
             by += 2;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_band_checks_every_pixel_including_border() {
+        fn check<const N: usize>(stride: usize, tail: usize) {
+            let start = 3;
+            let o = start + 2 * stride + 2;
+            // Deliberately unequal padding must not affect the last row,
+            // even when only part of a wider load would fit.
+            let len = start + (N - 1) * stride + N + tail;
+            let mut band = vec![i16::MIN; len];
+            for y in 0..N {
+                band[start + y * stride..][..N].fill(512);
+            }
+            assert!(cdef_band_uniform::<N>(&band, stride, o));
+            for y in 0..N {
+                for x in 0..N {
+                    let i = start + y * stride + x;
+                    for delta in [1, 256] {
+                        band[i] = 512 + delta;
+                        assert!(!cdef_band_uniform::<N>(&band, stride, o), "{N}: {x}, {y}");
+                    }
+                    band[i] = 512;
+                }
+            }
+        }
+        check::<8>(8, 0);
+        check::<8>(15, 4);
+        check::<12>(12, 0);
+        for tail in 0..=4 {
+            check::<12>(19, tail);
+        }
+    }
+
+    #[test]
+    fn constant_luma_selects_direction_zero_for_chroma() {
+        let dir8 = crate::cdef_dispatch::resolve_cdef_dir_8bpc();
+        let dir_hbd = crate::cdef_dispatch::resolve_cdef_dir_hbd();
+        // SAFETY: Both buffers contain a full 8×8 block at stride 8.
+        for v in 0..=u8::MAX {
+            let mut var = 1;
+            let dir = unsafe { dir8(&[v; 64], 8, &mut var) };
+            assert_eq!((dir, var), (0, 0), "8-bit level {v}");
+        }
+        for shift in [2, 4] {
+            for v in 0..1u16 << (8 + shift) {
+                let mut var = 1;
+                let dir = unsafe { dir_hbd(&[v; 64], 8, shift, &mut var) };
+                assert_eq!((dir, var), (0, 0), "shift {shift}, level {v}");
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    #[test]
+    fn band_taps_match_padded_offsets() {
+        for (dir, taps) in CDEF_DIRECTIONS.iter().enumerate() {
+            for (k, &tap) in taps.iter().enumerate() {
+                // Find the unique row with a column within the two-pixel halo.
+                let dy = (-2isize..=2)
+                    .find(|&row| (tap as isize - row * 12).abs() <= 2)
+                    .unwrap();
+                for stride in [12, 16, 336, 1936, 4112] {
+                    assert_eq!(
+                        cdef_band_tap(dir, k, stride),
+                        tap as isize + dy * (stride as isize - 12)
+                    );
+                }
+            }
         }
     }
 }

@@ -110,6 +110,11 @@ fn tx_type_first_kind(txtp: u32) -> usize {
 }
 
 #[inline(always)]
+fn tx_type_first_is_identity(txtp: u32) -> bool {
+    tx_type_first_kind(txtp) == crate::itx_2d::TX_KIND_IDENTITY
+}
+
+#[inline(always)]
 fn tx_type_second_kind(txtp: u32) -> usize {
     ((txtp >> TX_TYPE_SECOND_KIND_SHIFT) & TX_TYPE_KIND_MASK) as usize
 }
@@ -358,6 +363,7 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
 
     let first_kind = tx_type_first_kind(txtp);
     let second_kind = tx_type_second_kind(txtp);
+    let first_is_identity = tx_type_first_is_identity(txtp);
     let first_1d_fn = TX1D_FNS[t_dim.lw as usize][first_kind].unwrap();
     let second_1d_fn = TX1D_FNS[t_dim.lh as usize][second_kind].unwrap();
     let sh = imin(h as i32, 32) as usize;
@@ -420,12 +426,20 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
         }
     }
 
+    // The fused kernels take the coded rows from a 2D-scan `eob`.
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
+    let fused_eob = if first_is_identity && tx_type_class(txtp) != 0 {
+        rows_to_2d_eob(coded_rows(txtp, eob, tx, t_dim.lw as usize, sh), tx)
+    } else {
+        eob
+    };
+
     #[cfg(target_arch = "aarch64")]
     {
         // win.
         let can_fuse_neon_8bpc = BD::BPC == 8
             && tx_type_has_no_extension(txtp)
-            && tx_type_class(txtp) == 0
+            && (tx_type_class(txtp) == 0 || first_is_identity)
             && !force_generic_itx();
         if can_fuse_neon_8bpc {
             if let (Some(coeff16), Some(dst8)) = (
@@ -440,7 +454,7 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
                         stride,
                         w,
                         h,
-                        eob,
+                        fused_eob,
                         tx,
                         is_rect2,
                         shift0,
@@ -590,7 +604,7 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
     {
         let can_fuse_avx2_8bpc = BD::BPC == 8
             && tx_type_has_no_extension(txtp)
-            && tx_type_class(txtp) == 0
+            && (tx_type_class(txtp) == 0 || first_is_identity)
             && crate::itx_2d::is_itx_dense_kind(first_kind)
             && crate::itx_2d::is_itx_dense_kind(second_kind)
             && !force_generic_itx();
@@ -608,7 +622,7 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
                             stride,
                             w,
                             h,
-                            eob,
+                            fused_eob,
                             tx,
                             is_rect2,
                             shift0,
@@ -632,7 +646,7 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
                             stride,
                             w,
                             h,
-                            eob,
+                            fused_eob,
                             tx,
                             is_rect2,
                             shift0,
@@ -1860,8 +1874,22 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
     with_itx_scratch(&mut *tmp_buf, |tmp| {
         let mut row = 0usize;
         let tx_class = tx_type_class(txtp);
+        let rnd0 = (1 << shift0) >> 1;
 
-        if tx_class == 0 {
+        if first_is_identity {
+            row = coded_rows(txtp, eob, tx, t_dim.lw as usize, sh);
+            identity_first_pass(
+                coeff,
+                tmp.as_mut_slice(),
+                sw,
+                row,
+                is_rect2,
+                rnd0,
+                shift0,
+                row_clip_min,
+                row_clip_max,
+            );
+        } else if tx_class == 0 {
             let off = LAST_EOB_PER_COL.offset[tx] as usize;
             let last_eob = &LAST_EOB_PER_COL.table[off..];
             let mut ei = 0usize;
@@ -1884,8 +1912,6 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
         } else {
             let last_nz_row = if tx_class == 2 {
                 imin(sh as i32 - 1, eob) as usize
-            } else if tx_class == 3 {
-                (eob as usize) >> (t_dim.lw as usize + 2)
             } else {
                 sh - 1
             };
@@ -1908,17 +1934,18 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
         }
         coeff[..sw * sh].fill(C::ZERO);
 
-        let rnd0 = (1 << shift0) >> 1;
-        for y in 0..sh {
-            crate::filter::row_clip_ctx(
-                exec,
-                tmp.row_mut(y),
-                sw,
-                rnd0,
-                shift0,
-                row_clip_min,
-                row_clip_max,
-            );
+        if !first_is_identity {
+            for y in 0..sh {
+                crate::filter::row_clip_ctx(
+                    exec,
+                    tmp.row_mut(y),
+                    sw,
+                    rnd0,
+                    shift0,
+                    row_clip_min,
+                    row_clip_max,
+                );
+            }
         }
 
         let second_1d_fn_x8 = TX1D_FNS_X8[t_dim.lh as usize][second_kind];
@@ -1954,6 +1981,11 @@ fn inv_txfm_add_typed<BD: BitDepth, C: Coeff>(
     });
 }
 
+/// Coefficients are stored transposed (`coeff[y + x * h]`), which saves the
+/// SIMD code a transpose before the first (horizontal) 1-D transform. When that
+/// first transform is identity it needs none, so they are stored in raster
+/// order (`coeff[y * w + x]`) instead (dav2d 9ff78989). `w` and `h` are the
+/// coded dimensions, at most 32.
 pub(crate) fn inv_txfm_add_ctx<BD: BitDepth>(
     exec: &crate::exec_context::ExecContext,
     bd: BD,
@@ -1978,6 +2010,137 @@ pub(crate) fn inv_txfm_add_ctx<BD: BitDepth>(
     );
 }
 
+/// Number of leading rows of an identity-first block that can hold non-zero
+/// coefficients.
+fn coded_rows(txtp: u32, eob: i32, tx: usize, lw: usize, sh: usize) -> usize {
+    match tx_type_class(txtp) {
+        0 => {
+            let off = LAST_EOB_PER_COL.offset[tx] as usize;
+            let groups = &LAST_EOB_PER_COL.table[off..off + sh / 4];
+            let full = groups.iter().take_while(|&&last| eob > last as i32).count();
+            imin((full as i32 + 1) * 4, sh as i32) as usize
+        }
+        3 => imin((eob >> (lw + 2)) + 1, sh as i32) as usize,
+        // The inverted scan starts at the last position.
+        _ => sh,
+    }
+}
+
+/// An `eob` for which the 2D last-eob table yields at least `rows` coded rows,
+/// rounded up to a multiple of 4.
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "avx")))]
+fn rows_to_2d_eob(rows: usize, tx: usize) -> i32 {
+    match rows.div_ceil(4) {
+        0 | 1 => 0,
+        groups => {
+            let off = LAST_EOB_PER_COL.offset[tx] as usize;
+            LAST_EOB_PER_COL.table[off + groups - 2] as i32 + 1
+        }
+    }
+}
+
+/// Identity row pass over raster-order coefficients, including the rounding,
+/// shift and clip that follow it. Zero rows stay zero through all of these, so
+/// only the coded ones are processed.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn identity_first_pass_impl<C: Coeff>(
+    coeff: &[C],
+    tmp: &mut [i32],
+    w: usize,
+    rows: usize,
+    is_rect2: bool,
+    rnd: i32,
+    shift: i32,
+    min: i32,
+    max: i32,
+) {
+    let scale = match w {
+        4 => 128,
+        8 => 181,
+        16 => 256,
+        _ => 362,
+    };
+    for (dst, src) in tmp
+        .as_chunks_mut::<ITX_TMP_STRIDE>()
+        .0
+        .iter_mut()
+        .zip(coeff.chunks_exact(w))
+        .take(rows)
+    {
+        for (d, c) in dst[..w].iter_mut().zip(src) {
+            let mut v = c.to_i32();
+            if is_rect2 {
+                v = (v * 181 + 128) >> 8;
+            }
+            *d = ((v * scale + rnd) >> shift).max(min).min(max);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn identity_first_pass_avx2<C: Coeff>(
+    coeff: &[C],
+    tmp: &mut [i32],
+    w: usize,
+    rows: usize,
+    is_rect2: bool,
+    rnd: i32,
+    shift: i32,
+    min: i32,
+    max: i32,
+) {
+    identity_first_pass_impl(coeff, tmp, w, rows, is_rect2, rnd, shift, min, max)
+}
+
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+#[target_feature(enable = "sse4.1")]
+#[allow(clippy::too_many_arguments)]
+fn identity_first_pass_sse41<C: Coeff>(
+    coeff: &[C],
+    tmp: &mut [i32],
+    w: usize,
+    rows: usize,
+    is_rect2: bool,
+    rnd: i32,
+    shift: i32,
+    min: i32,
+    max: i32,
+) {
+    identity_first_pass_impl(coeff, tmp, w, rows, is_rect2, rnd, shift, min, max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn identity_first_pass<C: Coeff>(
+    coeff: &[C],
+    tmp: &mut [i32],
+    w: usize,
+    rows: usize,
+    is_rect2: bool,
+    rnd: i32,
+    shift: i32,
+    min: i32,
+    max: i32,
+) {
+    #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+    if crate::itx_1d::x86_itx_has_avx2() {
+        // SAFETY: AVX2 support was just checked.
+        return unsafe {
+            identity_first_pass_avx2(coeff, tmp, w, rows, is_rect2, rnd, shift, min, max)
+        };
+    }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
+    if crate::itx_1d::x86_itx_has_sse41() {
+        // SAFETY: SSE4.1 support was just checked.
+        return unsafe {
+            identity_first_pass_sse41(coeff, tmp, w, rows, is_rect2, rnd, shift, min, max)
+        };
+    }
+    identity_first_pass_impl(coeff, tmp, w, rows, is_rect2, rnd, shift, min, max)
+}
+
 /// Lossless identity transform (AVM `av2_lossless_inv_idtx_add{,_horz,_vert}`,
 /// CONFIG_IMPROVE_LOSSLESS_TXM): `Residual = Dequant >> (3 - tx_scale)` with
 /// `tx_scale = (w*h > 256)` (lossless TUs are at most 32x32), followed by the
@@ -2000,11 +2163,8 @@ fn lossless_idtx_add<BD: BitDepth, C: Coeff>(
     debug_assert!(w <= 32 && h <= 32);
     let shift = 3 - (w * h > 256) as u32;
     let mut res = [0i32; 32 * 32];
-    // Coefficients are stored column-major: (y, x) lives at `y + x * h`.
-    for y in 0..h {
-        for x in 0..w {
-            res[y * w + x] = coeff[y + x * h].to_i32() >> shift;
-        }
+    for (r, c) in res[..w * h].iter_mut().zip(&coeff[..w * h]) {
+        *r = c.to_i32() >> shift;
     }
     coeff[..w * h].fill(C::ZERO);
     residual_add_ctx(
@@ -2359,5 +2519,119 @@ mod rect_end_to_end {
     #[test]
     fn a_16x4() {
         adst_combos(14, 16, 4, 0xAD_164);
+    }
+}
+
+#[cfg(test)]
+mod identity_first {
+    //! Identity-first transforms against a plain reference that follows the
+    //! C formula, for every size and scan class, coded in raster order.
+    use super::*;
+    use crate::levels::txtp as tt;
+    use crate::pixel::{BitDepth8, BitDepth16};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % ((hi - lo) as u64 + 1)) as i32
+        }
+    }
+
+    /// Residual of the whole `w * h` block, in raster order.
+    fn reference(coeff: &[i32], tx: usize, txtp: u32, bitdepth: u32) -> Vec<i32> {
+        let d = &TXFM_DIMENSIONS[tx];
+        let (w, h) = (4 * d.w as usize, 4 * d.h as usize);
+        let (shift0, shift1) = (TX_SHIFT[tx][0] as i32, TX_SHIFT[tx][1] as i32);
+        let scale = [128, 181, 256, 362][d.lw as usize];
+        let (min, max) = (-(1 << (bitdepth + 7)), (1 << (bitdepth + 7)) - 1);
+        let mut res: Vec<i32> = coeff[..w * h]
+            .iter()
+            .map(|&c| {
+                let v = if (d.lw + d.lh) & 1 != 0 {
+                    (c * 181 + 128) >> 8
+                } else {
+                    c
+                };
+                ((v * scale + ((1 << shift0) >> 1)) >> shift0).clamp(min, max)
+            })
+            .collect();
+        let col = TX1D_FNS[d.lh as usize][tx_type_second_kind(txtp)].unwrap();
+        for x in 0..w {
+            col(&mut res[x..], w);
+        }
+        for v in &mut res {
+            *v = (*v + ((1 << shift1) >> 1)) >> shift1;
+        }
+        res
+    }
+
+    fn check<BD: BitDepth>(bd: BD, bitdepth: u32, range: i32) {
+        let mut rng = Rng(0x1D + bitdepth as u64);
+        let (mut cases, pixel_max) = (0, (1 << bitdepth) - 1);
+        for tx in 0..TXFM_DIMENSIONS.len() {
+            let d = &TXFM_DIMENSIONS[tx];
+            let (w, h) = (4 * d.w as usize, 4 * d.h as usize);
+            if w > 32 || h > 32 {
+                continue;
+            }
+            for txtp in [tt::IDTX, tt::IDTX_INV, tt::V_DCT, tt::V_ADST, tt::V_FLIPADST] {
+                let second = tx_type_second_kind(txtp as u32);
+                if TX1D_FNS[d.lh as usize][second].is_none() || (h == 32 && second > 1) {
+                    continue;
+                }
+                for _ in 0..40 {
+                    let eob = rng.range(0, (w * h) as i32 - 1);
+                    let mut raster = vec![0i32; w * h];
+                    for i in 0..w * h {
+                        // Positions the scan of this class can reach by `eob`.
+                        let pos = match txtp {
+                            tt::IDTX if i as i32 <= eob => {
+                                let rc = crate::scan::SCANS[tx][i] as usize;
+                                (rc % h) * w + rc / h
+                            }
+                            tt::IDTX_INV => i,
+                            _ if txtp != tt::IDTX && i as i32 <= eob => i,
+                            _ => continue,
+                        };
+                        raster[pos] = rng.range(-range, range);
+                    }
+                    let res = reference(&raster, tx, txtp as u32, bitdepth);
+                    let mut coeff: Vec<BD::Coef> =
+                        raster.iter().map(|&c| BD::Coef::from_i32(c)).collect();
+                    let mut dst: Vec<BD::Pixel> =
+                        (0..w * h).map(|_| bd.pixel_clip(rng.range(0, pixel_max))).collect();
+                    let want: Vec<i32> = dst
+                        .iter()
+                        .zip(&res)
+                        .map(|(&p, r)| (p.into() + r).clamp(0, pixel_max))
+                        .collect();
+                    let mut buf = Box::new([0x5A5A_5A5Ai32; ITX_TMP_PIXELS]);
+                    inv_txfm_add(bd, &mut dst, 0, w, &mut coeff, txtp as u32, eob, tx, &mut buf);
+                    let got: Vec<i32> = dst.iter().map(|&p| p.into()).collect();
+                    assert!(got == want, "{bitdepth}-bit tx={tx} txtp={txtp:#x} eob={eob}");
+                    assert!(coeff.iter().all(|c| c.to_i32() == 0), "coefficients not cleared");
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 1000);
+    }
+
+    #[test]
+    fn matches_reference_8bit() {
+        check(BitDepth8, 8, 1 << 9);
+        check(BitDepth8, 8, i16::MAX as i32);
+    }
+
+    #[test]
+    fn matches_reference_10bit() {
+        check(BitDepth16::new(10), 10, 1 << 11);
+        check(BitDepth16::new(10), 10, (1 << 17) - 1);
     }
 }

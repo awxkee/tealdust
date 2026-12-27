@@ -749,13 +749,14 @@ fn neon_identity_scale(n: usize) -> i16 {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn neon_identity_i16x4_coeff_to_i32<const IS_RECT2: bool>(
-    coeff: &[i16],
-    off: usize,
+fn neon_identity_i16x4_round(
+    v: int16x4_t,
     scale: i16,
-) -> int32x4_t {
-    let v = neon_load4_i16_coeff_packed_const::<IS_RECT2>(coeff, off);
-    vmull_n_s16(v, scale)
+    rnd: int32x4_t,
+    nsh: int32x4_t,
+) -> int16x4_t {
+    // The 8-bit row clip range is i16, so the narrowing does the clip.
+    vqmovn_s32(vshlq_s32(vmlal_n_s16(rnd, v, scale), nsh))
 }
 
 #[inline]
@@ -1982,7 +1983,7 @@ fn tx_dequant_dense_neon_i16_impl_const<const W: usize, const H: usize, const IS
         let mut y = 0usize;
 
         if first_kind == crate::itx_2d::TX_KIND_IDENTITY {
-            y = identity_pass::<W, H, IS_RECT2>(coeff, nrows, rnd, nsh, minv, maxv, scratch, y);
+            y = identity_pass::<W, IS_RECT2>(coeff, nrows, rnd, nsh, scratch);
         }
 
         if first_kind == crate::itx_2d::TX_KIND_DCT && W == 16 {
@@ -2145,31 +2146,32 @@ fn neon_col_generic_store_x4<const W: usize, const H: usize>(
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-fn identity_pass<const W: usize, const H: usize, const IS_RECT2: bool>(
-    coeff: &mut [i16],
+fn identity_pass<const W: usize, const IS_RECT2: bool>(
+    coeff: &[i16],
     nrows: usize,
     rnd: int32x4_t,
     nsh: int32x4_t,
-    minv: int32x4_t,
-    maxv: int32x4_t,
     scratch: &mut [i16],
-    y: usize,
 ) -> usize {
+    // Coefficients are in raster order here, like the scratch rows, and `nrows`
+    // is a multiple of 4, so there are at least 16 of them.
     let scale = neon_identity_scale(W);
-    let mut y = y;
-    while y + 4 <= nrows {
-        let mut m = 0usize;
-        while m < W {
-            let a0 = neon_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 0) * H, scale);
-            let a1 = neon_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 1) * H, scale);
-            let a2 = neon_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 2) * H, scale);
-            let a3 = neon_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 3) * H, scale);
-            neon_store4x4_i16_clip::<W>(scratch, y * W + m, a0, a1, a2, a3, rnd, nsh, minv, maxv);
-            m += 4;
+    let n = nrows * W;
+    for (src, dst) in coeff[..n]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(scratch[..n].as_chunks_mut::<8>().0.iter_mut())
+    {
+        let mut v = unsafe { vld1q_s16(src.as_ptr()) };
+        if IS_RECT2 {
+            v = vqrdmulhq_n_s16(v, 0x5a80);
         }
-        y += 4;
+        let lo = neon_identity_i16x4_round(vget_low_s16(v), scale, rnd, nsh);
+        let hi = neon_identity_i16x4_round(vget_high_s16(v), scale, rnd, nsh);
+        unsafe { vst1q_s16(dst.as_mut_ptr(), vcombine_s16(lo, hi)) };
     }
-    y
+    nrows
 }
 
 #[inline(never)]
@@ -3251,7 +3253,7 @@ fn tx_dequant_dense_neon_i16_fused_8bpc_impl_const<
         let mut y = 0usize;
 
         if first_kind == crate::itx_2d::TX_KIND_IDENTITY {
-            y = identity_pass::<W, H, IS_RECT2>(coeff, nrows, rnd, nsh, minv, maxv, scratch, y);
+            y = identity_pass::<W, IS_RECT2>(coeff, nrows, rnd, nsh, scratch);
         }
 
         if first_kind == crate::itx_2d::TX_KIND_DCT && W == 16 {
@@ -3456,7 +3458,7 @@ fn tx_dequant_dense_neon_i16_fused_8bpc_hot_impl_const<
         let mut y = 0usize;
 
         if FIRST_KIND == crate::itx_2d::TX_KIND_IDENTITY {
-            y = identity_pass::<W, H, IS_RECT2>(coeff, nrows, rnd, nsh, minv, maxv, scratch, y);
+            y = identity_pass::<W, IS_RECT2>(coeff, nrows, rnd, nsh, scratch);
         }
 
         if FIRST_KIND == crate::itx_2d::TX_KIND_DCT && W == 16 {
@@ -3537,17 +3539,30 @@ fn tx_dequant_dense_neon_i16_fused_4x4<const W: usize, const H: usize, const IS_
             vminq_s32(vmaxq_s32(vshlq_s32(vaddq_s32(a, rnd), nsh), minv), maxv)
         }};
     }
-    let cc0 = rrow!(0);
-    let cc1 = rrow!(1);
-    let cc2 = rrow!(2);
-    let cc3 = rrow!(3);
-    // Transpose (output-cols -> rows), identical to neon_store4x4_i16_clip.
-    let t01 = vtrnq_s32(cc0, cc1);
-    let t23 = vtrnq_s32(cc2, cc3);
-    let r0 = vqmovn_s32(vcombine_s32(vget_low_s32(t01.0), vget_low_s32(t23.0)));
-    let r1 = vqmovn_s32(vcombine_s32(vget_low_s32(t01.1), vget_low_s32(t23.1)));
-    let r2 = vqmovn_s32(vcombine_s32(vget_high_s32(t01.0), vget_high_s32(t23.0)));
-    let r3 = vqmovn_s32(vcombine_s32(vget_high_s32(t01.1), vget_high_s32(t23.1)));
+    let (r0, r1, r2, r3) = if first_kind == crate::itx_2d::TX_KIND_IDENTITY {
+        // Raster-order coefficients: already rows.
+        let scale = neon_identity_scale(4);
+        (
+            neon_identity_i16x4_round(c0, scale, rnd, nsh),
+            neon_identity_i16x4_round(c1, scale, rnd, nsh),
+            neon_identity_i16x4_round(c2, scale, rnd, nsh),
+            neon_identity_i16x4_round(c3, scale, rnd, nsh),
+        )
+    } else {
+        let cc0 = rrow!(0);
+        let cc1 = rrow!(1);
+        let cc2 = rrow!(2);
+        let cc3 = rrow!(3);
+        // Transpose (output-cols -> rows), identical to neon_store4x4_i16_clip.
+        let t01 = vtrnq_s32(cc0, cc1);
+        let t23 = vtrnq_s32(cc2, cc3);
+        (
+            vqmovn_s32(vcombine_s32(vget_low_s32(t01.0), vget_low_s32(t23.0))),
+            vqmovn_s32(vcombine_s32(vget_low_s32(t01.1), vget_low_s32(t23.1))),
+            vqmovn_s32(vcombine_s32(vget_high_s32(t01.0), vget_high_s32(t23.0))),
+            vqmovn_s32(vcombine_s32(vget_high_s32(t01.1), vget_high_s32(t23.1))),
+        )
+    };
     macro_rules! rcol {
         ($m:expr) => {{
             let mut b = vmlal_n_s16(z, r0, neon_tx_dense_coeff_i16(second_kind, 4, $m, 0));

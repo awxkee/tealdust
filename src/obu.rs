@@ -39,6 +39,51 @@ use crate::warpmv::resolve_divisor_32;
 
 type Result<T> = std::result::Result<T, TealdustError>;
 
+/// Decoder state a frame header is parsed against, besides its sequence header
+/// and reference slots.
+pub(crate) struct FrameHdrState<'a> {
+    pub(crate) mfh: &'a [Option<crate::headers::MfhParams>; crate::headers::MAX_MFH_NUM],
+    /// Slots the frame may reference (see `get_ref_frames`).
+    pub(crate) allowed_slots: u8,
+    pub(crate) tlayer_id: u8,
+    pub(crate) mlayer_id: u8,
+    pub(crate) xlayer_id: u8,
+    /// Film grain models a frame may name; all of them unless in strict mode.
+    pub(crate) fgm_mask: u8,
+    /// Slots a RAS frame made invalid as references until they are refreshed
+    /// (AVM `valid_for_referencing`).
+    pub(crate) invalid_refs: &'a mut u8,
+}
+
+/// AVM `is_mlayer_transitively_dependent`.
+fn mlayer_depends_on(seqhdr: &SequenceHeader, a: u8, b: u8) -> bool {
+    if a == b {
+        return true;
+    }
+    if !seqhdr.mlayer_dependency_present {
+        return a > b;
+    }
+    let mut seen = 1u8 << (a & 7);
+    let mut todo = seen;
+    while todo != 0 {
+        let m = todo.trailing_zeros() as usize;
+        if m == b as usize {
+            return true;
+        }
+        let deps = seqhdr.mlayer_dependencies[m] & !seen;
+        seen |= deps;
+        todo = (todo & (todo - 1)) | deps;
+    }
+    false
+}
+
+/// Whether `refhdr` is one of the long-term key frames `hdr` keeps.
+fn is_ltr_ref(hdr: &FrameHeader, refhdr: &FrameHeader) -> bool {
+    hdr.ref_long_term_ids[..hdr.num_ref_key_frames as usize]
+        .iter()
+        .any(|&id| id as i32 == refhdr.ltr_id as i32)
+}
+
 /// Resolve a reference-bank slot by index, rejecting out-of-range indices.
 ///
 /// `hdr.refidx` entries are read from the bitstream, and on the
@@ -409,14 +454,10 @@ pub fn parse_tile_info_frmhdr(
             )?;
             t.col_start_sb[t.cols as usize] = sbw as u16;
             t.row_start_sb[t.rows as usize] = sbh as u16;
-        } else if sbmul == 2 {
-            for n in 0..hdr.tiling.t.rows as usize {
-                hdr.tiling.t.row_start_sb[n] *= 2;
-            }
-            for n in 0..hdr.tiling.t.cols as usize {
-                hdr.tiling.t.col_start_sb[n] *= 2;
-            }
         }
+        // Non-uniform positions are reused as they are: reuse needs the same
+        // number of superblocks, each counted in its own superblock size
+        // (dav2d 414e128a, AVM reconstruct_tile_info_max_tile).
     } else {
         sbmul = if seqhdr.sb128 == 2 && hdr.is_key_or_intra() {
             2
@@ -546,7 +587,11 @@ pub fn rescale_matrix(dm: &mut [i32; 6], sm: &[i32; 6], in_dist: i32, out_dist: 
 pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
     let mut hdr = SequenceHeader::default();
 
-    hdr.id = gb.get_vlc() as u8;
+    let id = gb.get_vlc();
+    if id >= 16 {
+        return Err(TealdustError::InvalidSequenceHeader);
+    }
+    hdr.id = id as u8;
     hdr.profile = gb.get_bits(5) as u8;
     // AV2 defines profiles 0–8; the original check (> 2) matches AV1 which only
     // has profiles 0-2. Relax to 8 so real AV2 encoders (e.g. profile 4) pass.
@@ -576,10 +621,11 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
         _ => {}
     }
 
-    hdr.hbd = gb.get_vlc() as u8;
-    if hdr.hbd > 2 {
+    let bitdepth_idx = gb.get_vlc();
+    if bitdepth_idx > 2 {
         return Err(TealdustError::InvalidSequenceHeader);
     }
+    hdr.hbd = bitdepth_idx as u8;
     if hdr.hbd < 2 {
         hdr.hbd ^= 1;
     }
@@ -966,21 +1012,19 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
     }
 
     // extension handling — skip for non-strict mode
-    let has_extension = gb.get_bit() != 0;
-    if has_extension {
-        // skip extension bits (we don't parse them)
+    if gb.get_bit() != 0 && !gb.skip_extension() {
+        return Err(TealdustError::InvalidSequenceHeader);
     }
 
     check_trailing_bits(gb, strict)?;
     Ok(hdr)
 }
 
-pub fn parse_frame_hdr(
+pub(crate) fn parse_frame_hdr(
     seqhdr: &SequenceHeader,
     refs: &[RefState; 8],
-    mfh: &[Option<crate::headers::MfhParams>; crate::headers::MAX_MFH_NUM],
+    st: FrameHdrState,
     obu_type: ObuType,
-    allowed_slots: u8,
     gb: &mut GetBits,
 ) -> Result<FrameHeader> {
     use crate::levels::MotionMode;
@@ -989,7 +1033,27 @@ pub fn parse_frame_hdr(
         SUBSET_MASKS_UV, SUBSET_MASKS_Y, WIENER_NS_FILTERS,
     };
 
-    let mut hdr = FrameHeader::default();
+    let FrameHdrState {
+        mfh,
+        allowed_slots,
+        fgm_mask,
+        invalid_refs,
+        ..
+    } = st;
+
+    if seqhdr.reduced_still_picture_header && obu_type != ObuType::ClosedLoopKf {
+        return Err(TealdustError::InvalidFrameHeader);
+    }
+
+    // The layer ids come first: they select the usable references.
+    let mut hdr = FrameHeader {
+        tlayer_id: st.tlayer_id,
+        mlayer_id: st.mlayer_id,
+        xlayer_id: st.xlayer_id,
+        ..Default::default()
+    };
+    // TIP-output frames keep these; later frames may predict from them.
+    hdr.gmv.m = [DEFAULT_WM_PARAMS; 7];
 
     // AVM setup_multiframe_header_id / setup_sequence_header_id: bridge
     // frames carry no mfh_id; the sequence header id is coded only with
@@ -1034,6 +1098,9 @@ pub fn parse_frame_hdr(
             if hdr.film_grain.present != 0 {
                 hdr.film_grain.id = gb.get_bits(3) as u8;
                 hdr.film_grain.seed = gb.get_bits(16);
+                if fgm_mask & (1 << hdr.film_grain.id) == 0 {
+                    return Err(TealdustError::InvalidFrameHeader);
+                }
             }
         }
         return Ok(hdr);
@@ -1074,6 +1141,15 @@ pub fn parse_frame_hdr(
             hdr.num_ref_key_frames = gb.get_bits(3) as u8;
             for n in 0..hdr.num_ref_key_frames as usize {
                 hdr.ref_long_term_ids[n] = gb.get_bits(lt_bits) as u8;
+                // AVM check_long_term_ids_exist
+                let id = hdr.ref_long_term_ids[n] as i32;
+                if !refs[..seqhdr.ref_frames as usize]
+                    .iter()
+                    .filter_map(|r| r.p.frame_hdr.as_ref())
+                    .any(|h| h.ltr_id as i32 == id)
+                {
+                    return Err(TealdustError::InvalidReferenceFrame);
+                }
             }
         }
         if obu_type != ObuType::Bridge {
@@ -1111,7 +1187,11 @@ pub fn parse_frame_hdr(
         if obu_type == ObuType::ClosedLoopKf && seqhdr.max_mlayer_id == 0 {
             hdr.refresh_frame_flags = all_slots;
         } else if seqhdr.short_refresh_frame_flags {
-            hdr.refresh_frame_flags = 1 << gb.get_bits(seqhdr.ref_frames_log2 as i32);
+            let refresh_idx = gb.get_bits(seqhdr.ref_frames_log2 as i32);
+            if refresh_idx >= seqhdr.ref_frames as u32 {
+                return Err(TealdustError::InvalidFrameHeader);
+            }
+            hdr.refresh_frame_flags = 1 << refresh_idx;
         } else {
             hdr.refresh_frame_flags = gb.get_bits(seqhdr.ref_frames as i32) as u8;
         }
@@ -1122,10 +1202,7 @@ pub fn parse_frame_hdr(
             let Some(rh) = r.p.frame_hdr.as_ref() else {
                 continue;
             };
-            let kept = hdr.ref_long_term_ids[..hdr.num_ref_key_frames as usize]
-                .iter()
-                .any(|&id| id as i32 == rh.ltr_id as i32);
-            if kept {
+            if is_ltr_ref(&hdr, rh) {
                 flags &= !(1u8 << i);
             }
         }
@@ -1141,6 +1218,21 @@ pub fn parse_frame_hdr(
         }
     } else {
         hdr.refresh_frame_flags = gb.get_bits(seqhdr.ref_frames as i32) as u8;
+    }
+
+    if obu_type == ObuType::Ras {
+        // AVM mark_reference_frames_with_long_term_ids
+        for (i, r) in refs.iter().enumerate().take(seqhdr.ref_frames as usize) {
+            let rh = r.p.frame_hdr.as_deref();
+            if rh.is_some_and(|h| !mlayer_depends_on(seqhdr, h.mlayer_id, hdr.mlayer_id)) {
+                continue;
+            }
+            if rh.is_some_and(|h| is_ltr_ref(&hdr, h)) {
+                *invalid_refs &= !(1 << i);
+            } else {
+                *invalid_refs |= 1 << i;
+            }
+        }
     }
 
     let mut tip_output_frame = false;
@@ -1204,6 +1296,13 @@ pub fn parse_frame_hdr(
             }
         }
 
+        if hdr.refidx[..hdr.n_ref_frames as usize]
+            .iter()
+            .any(|&r| *invalid_refs & (1 << r) != 0)
+        {
+            return Err(TealdustError::InvalidReferenceFrame);
+        }
+
         // base_resolution_update (AV2 §5.9.6): not parsed by the reference decoder
 
         if seqhdr.ref_frame_mvs && hdr.frame_type == FrameType::Inter {
@@ -1236,7 +1335,7 @@ pub fn parse_frame_hdr(
                 }
                 if hdr.has_bothside_refs == 0
                     || !seqhdr.tip_refine_mv
-                    || (seqhdr.opfl_refine == 0 && !seqhdr.refine_mv)
+                    || (hdr.opfl_refine_type == 0 && !seqhdr.refine_mv)
                 {
                     hdr.tip.global_wtd_idx = gb.get_bits(3) as u8;
                 }
@@ -1269,6 +1368,13 @@ pub fn parse_frame_hdr(
             } else {
                 2 * gb.get_bit() as u8
             };
+        }
+
+        // AVM tip_mode_legal_check
+        if (obu_type == ObuType::Tip || obu_type == ObuType::LeadingTip)
+            && (hdr.tip.frame_mode != 2 || seqhdr.tip_mode != 1)
+        {
+            return Err(TealdustError::InvalidFrameHeader);
         }
 
         if hdr.tip.frame_mode == 2 {
@@ -1819,6 +1925,31 @@ pub fn parse_frame_hdr(
                 }
             }
 
+            // Restoration units can't cross internal tile boundaries (AVM
+            // read_lr: the unit size must divide all tiles but the last).
+            let luma_log2 = if hdr.restoration.p[0].restoration_type != 0 {
+                hdr.restoration.unit_size[0]
+            } else {
+                6
+            };
+            let chroma_log2 = if hdr.restoration.p[1].restoration_type != 0
+                || hdr.restoration.p[2].restoration_type != 0
+            {
+                hdr.restoration.unit_size[1] + ss
+            } else {
+                6
+            };
+            let max_unit_log2 = luma_log2.max(chroma_log2) as i32;
+            let tile_mask = (1u16 << imax(max_unit_log2 - 6 - hdr.sb128 as i32, 0)) - 1;
+            let t = &hdr.tiling.t;
+            if t.col_start_sb[1..t.cols as usize]
+                .iter()
+                .chain(&t.row_start_sb[1..t.rows as usize])
+                .any(|&s| s & tile_mask != 0)
+            {
+                return Err(TealdustError::InvalidFrameHeader);
+            }
+
             // NS wiener filter parsing. The dictionary size follows the *luma*
             // pc-wiener enable for every plane; the 16 pc-wiener filters are
             // only part of the luma dictionary.
@@ -2078,6 +2209,10 @@ pub fn parse_frame_hdr(
                         hdr.ccso.p[p].scale_idx = gb.get_bits(2) as u8;
                         if hdr.ccso.p[p].bo_only != 0 {
                             hdr.ccso.p[p].max_band_log2 = gb.get_bits(3) as u8;
+                            // at most 64 bands (AVM CCSO_BAND_NUM)
+                            if hdr.ccso.p[p].max_band_log2 == 7 {
+                                return Err(TealdustError::InvalidFrameHeader);
+                            }
                         } else {
                             hdr.ccso.p[p].quant_idx = gb.get_bits(2) as u8;
                             hdr.ccso.p[p].ext_filter_support = gb.get_bits(3) as u8;
@@ -2164,9 +2299,6 @@ pub fn parse_frame_hdr(
 
         hdr.reduced_txtp_set = gb.get_bits(2) as u8;
 
-        for i in 0..7 {
-            hdr.gmv.m[i] = DEFAULT_WM_PARAMS;
-        }
         if hdr.is_inter_or_switch() && seqhdr.global_motion && gb.get_bit() != 0 {
             if hdr.n_ref_frames == 0 {
                 return Err(TealdustError::InvalidFrameHeader);
@@ -2268,6 +2400,9 @@ pub fn parse_frame_hdr(
         if hdr.film_grain.present != 0 {
             hdr.film_grain.id = gb.get_bits(3) as u8;
             hdr.film_grain.seed = gb.get_bits(16);
+            if fgm_mask & (1 << hdr.film_grain.id) == 0 {
+                return Err(TealdustError::InvalidFrameHeader);
+            }
         }
     }
 
@@ -2374,6 +2509,9 @@ pub fn parse_ci_hdr(ci: &mut ContentInterpretation, gb: &mut GetBits) -> Result<
 
     if ci.color_description_present {
         let desc_type = gb.get_golomb(2);
+        if desc_type > 127 {
+            return Err(TealdustError::InvalidObu);
+        }
         ci.color.desc_type = match desc_type {
             0 => ColorDescription::Explicit,
             1 => ColorDescription::Bt709Sdr,
@@ -2827,7 +2965,9 @@ pub fn get_ref_frames(
         let q_thr = (maxq + minq + 1) >> 1;
         let mut maxpocdiff = [0i32; 2];
         let mut num = [0i32; 2];
-        let mut furthest_idx = [0usize; 2];
+        // 7: nothing is dropped when every candidate shares the frame's POC
+        // (AVM get_unmapped_ref returns INVALID_IDX).
+        let mut furthest_idx = [7usize; 2];
         for n in 0..8usize {
             let r = &ref_info[sort_idx[n] as usize];
             if (r.qidx as i32) < q_thr {
@@ -2860,11 +3000,12 @@ pub fn get_ref_frames(
         }
     }
 
-    for n in 0..7usize {
-        hdr.refidx[n] = sort_idx[if (n as i32) < n_refs { n } else { 0 }] as i8;
+    let n_total = imin(7, n_refs);
+    for (dst, &src) in hdr.refidx.iter_mut().zip(&sort_idx[..n_total as usize]) {
+        *dst = src as i8;
     }
 
-    imin(7, n_refs)
+    n_total
 }
 
 pub fn find_tip_ref_frames(
@@ -2921,6 +3062,29 @@ pub fn find_tip_ref_frames(
     };
     hdr.tip.reference[0] = r0 as i8;
     hdr.tip.reference[1] = r1 as i8;
+
+    // AVM tip_mode_legal_check: TIP needs refs on both sides or two past ones,
+    // unscaled TIP refs, and motion vectors in at least one of them.
+    if hdr.tip.frame_mode != 0 {
+        if hdr.has_bothside_refs == 0 && n_past < 2 {
+            return Err(TealdustError::InvalidFrameHeader);
+        }
+        let mut any_motion = false;
+        for r in [r0, r1] {
+            let refhdr = ref_slot(refs, hdr.refidx[r as usize] as i32)?
+                .p
+                .frame_hdr
+                .as_ref()
+                .ok_or(TealdustError::InvalidReferenceFrame)?;
+            if refhdr.width != hdr.width || refhdr.height != hdr.height {
+                return Err(TealdustError::InvalidFrameHeader);
+            }
+            any_motion |= refhdr.is_inter_or_switch();
+        }
+        if !any_motion {
+            return Err(TealdustError::InvalidFrameHeader);
+        }
+    }
     Ok(())
 }
 
@@ -2965,6 +3129,14 @@ pub fn derive_pri_sec_ref(
             Some(fh) => fh,
             None => continue,
         };
+        // Only the first slot holding a frame is a candidate (AVM
+        // init_ref_map_pair frees the later ones).
+        if refs[..hdr.refidx[i] as usize]
+            .iter()
+            .any(|r| r.p.frame_hdr.as_ref().is_some_and(|h| Arc::ptr_eq(h, refhdr)))
+        {
+            continue;
+        }
         // only inter frames (not key, intra-only or S-frames) seed the CDFs
         if refhdr.frame_type != FrameType::Inter {
             continue;
@@ -3123,6 +3295,10 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
                 .ok_or(TealdustError::MissingSequenceHeader)?
                 .clone();
 
+            if tlayer_id > seqhdr.max_tlayer_id as i32 || mlayer_id > seqhdr.max_mlayer_id as i32 {
+                return Err(TealdustError::InvalidObu);
+            }
+
             // Header-only OBUs carry no first-tile-group bit and no tiles.
             let hdr_only = matches!(
                 obu_type,
@@ -3183,8 +3359,21 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
                     0xff
                 };
                 let hdr_start = gb.bit_pos();
-                let mut hdr =
-                    parse_frame_hdr(&seqhdr, &c.refs, &c.mfh, obu_type, allowed_slots, &mut gb)?;
+                let fgm_mask = if c.strict_std_compliance {
+                    (0..8).fold(0u8, |m, i| m | (c.fgm[i].is_some() as u8) << i)
+                } else {
+                    0xff
+                };
+                let st = FrameHdrState {
+                    mfh: &c.mfh,
+                    allowed_slots,
+                    tlayer_id: tlayer_id as u8,
+                    mlayer_id: mlayer_id as u8,
+                    xlayer_id: xlayer_id as u8,
+                    fgm_mask,
+                    invalid_refs: &mut c.invalid_refs,
+                };
+                let hdr = parse_frame_hdr(&seqhdr, &c.refs, st, obu_type, &mut gb)?;
                 let ml = (mlayer_id as usize).min(7);
                 if obu_type == ObuType::OpenLoopKf {
                     c.olk_refresh[ml] = hdr.refresh_frame_flags as i16;
@@ -3193,9 +3382,6 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
                     let co = &mut c.olk_co_vcl_refresh[ml];
                     *co = (*co).max(0) | hdr.refresh_frame_flags as i16;
                 }
-                hdr.tlayer_id = tlayer_id as u8;
-                hdr.mlayer_id = mlayer_id as u8;
-                hdr.xlayer_id = xlayer_id as u8;
                 // AVM reset_qm_list: key frames starting a TU, RAS frames and
                 // restricted switch frames return the QM levels not signalled
                 // in this TU to the predefined matrices.
@@ -3287,17 +3473,18 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
                 .ok_or(TealdustError::MissingSequenceHeader)?
                 .clone();
             let fgm = parse_fgm_hdr(&mut gb, seqhdr.layout)?;
+            check_trailing_bits(&mut gb, c.strict_std_compliance)?;
             for (i, entry) in fgm.into_iter().enumerate() {
                 if entry.is_some() {
                     c.fgm[i] = entry;
                 }
             }
-            check_trailing_bits(&mut gb, c.strict_std_compliance)?;
         }
 
         Some(ObuType::MultiFrameHdr) => {
             // AVM av2_read_multi_frame_header. The extension flag and any
-            // extension data that follow are skipped with the OBU.
+            // extension data that follow are skipped with the OBU, and only
+            // checked in strict mode.
             let seq_id = gb.get_vlc();
             let id_minus_1 = gb.get_vlc() as usize;
             if seq_id >= 16 || id_minus_1 >= crate::headers::MAX_MFH_NUM - 1 || gb.has_error() {
@@ -3329,6 +3516,12 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
             if gb.has_error() {
                 return Err(TealdustError::InvalidObu);
             }
+            if c.strict_std_compliance {
+                if gb.get_bit() != 0 && !gb.skip_extension() {
+                    return Err(TealdustError::InvalidObu);
+                }
+                check_trailing_bits(&mut gb, true)?;
+            }
             c.mfh[id_minus_1 + 1] = Some(m);
         }
 
@@ -3340,9 +3533,23 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
         }
 
         Some(ObuType::Metadata) => {
+            // AVM read_metadata_short: metadata_is_suffix and muh_layer_idc,
+            // muh_cancel_flag, muh_persistence_idc, then the type. Layers and
+            // persistence aren't tracked.
+            gb.get_bits(4);
+            let cancel = gb.get_bit() != 0;
+            gb.get_bits(3);
             let meta_type = gb.get_uleb128();
             if gb.has_error() {
                 return Err(TealdustError::InvalidObu);
+            }
+            if cancel {
+                if meta_type == ObuMetaType::HdrCll as u32 {
+                    c.content_light = None;
+                } else if meta_type == ObuMetaType::HdrMdcv as u32 {
+                    c.mastering_display = None;
+                }
+                return Ok(total_consumed);
             }
             match meta_type {
                 v if v == ObuMetaType::HdrCll as u32 => {

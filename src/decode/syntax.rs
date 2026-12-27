@@ -620,6 +620,49 @@ fn read_pal_direction(sz: &[i32; 4], read_bit: impl FnOnce() -> u32) -> u32 {
     }
 }
 
+/// Palette indices are coded in neighbor order. A repeated color comes
+/// first, then the remaining neighbors, then unused indices in numeric order.
+/// A smaller palette uses a prefix of the same eight-color permutation.
+/// Each word stores the context in the low three bits, then three bits per color.
+static PALETTE_ORDERS: [u32; 512] = {
+    let mut orders = [0u32; 512];
+    let mut i = 0;
+    while i < orders.len() {
+        let left = i & 7;
+        let top = (i >> 3) & 7;
+        let diag = i >> 6;
+        let (ctx, first) = if left == top {
+            (3 + (left == diag) as usize, left)
+        } else if diag == left || diag == top {
+            (2, diag)
+        } else {
+            (1, left)
+        };
+        let mut order = ctx as u32;
+        let mut used = 0u8;
+        let mut n = 0;
+        let mut j = 0;
+        while j < 12 {
+            let c = match j {
+                0 => first,
+                1 => left,
+                2 => top,
+                3 => diag,
+                _ => j - 4,
+            };
+            if used & (1 << c) == 0 {
+                order |= (c as u32) << (3 + n * 3);
+                used |= 1 << c;
+                n += 1;
+            }
+            j += 1;
+        }
+        orders[i] = order;
+        i += 1;
+    }
+    orders
+};
+
 pub(crate) fn read_pal_indices<const UPDATE_CDF: bool, M: MsacReader<UPDATE_CDF>>(
     msac: &mut M,
     cdf_m: &mut CdfModeContext,
@@ -688,68 +731,41 @@ pub(crate) fn read_pal_indices<const UPDATE_CDF: bool, M: MsacReader<UPDATE_CDF>
                 for m in 1..lim2 {
                     scratch[(off + m as isize * strides[1]) as usize] = next_v as u8;
                 }
+            } else if pal_sz == 2 {
+                // With two colors the majority of the three neighbors is
+                // always first. The coded bit selects it or the other color.
+                let mut prev_tl = prev_v;
+                let mut prev_l = next_v;
+                for m in 1..lim2 {
+                    let dst = (off + m as isize * strides[1]) as usize;
+                    let prev_t = scratch[dst - strides[0] as usize] as i32;
+                    let equal = prev_t == prev_l;
+                    let ctx = 2 + equal as usize * (1 + (prev_tl == prev_l) as usize);
+                    let pred = if equal { prev_l } else { prev_tl };
+                    let bit = msac.decode_bool_adapt(cdf_m.pal_idx(0, ctx));
+                    prev_l = pred ^ bit as i32;
+                    scratch[dst] = prev_l as u8;
+                    prev_tl = prev_t;
+                }
             } else {
                 let mut prev_tl = prev_v;
                 let mut prev_l = next_v;
                 for m in 1..lim2 {
                     let prev_t =
                         scratch[(off - strides[0] + m as isize * strides[1]) as usize] as i32;
-                    let ctx = if prev_t == prev_l {
-                        3 + (prev_tl == prev_l) as usize
+                    // In a vertical scan the physical left and top swap.
+                    let (left, top) = if dir == 0 {
+                        (prev_l, prev_t)
                     } else {
-                        1 + (prev_t == prev_tl || prev_l == prev_tl) as usize
+                        (prev_t, prev_l)
                     };
-                    let v = msac
-                        .decode_symbol_adapt_padded::<8>(cdf_m.pal_idx(pal_cdf_base, ctx), nsym)
-                        as i32;
-                    let p = match ctx {
-                        1 => match v {
-                            0 | 1 => {
-                                if v == dir as i32 {
-                                    prev_l
-                                } else {
-                                    prev_t
-                                }
-                            }
-                            2 => prev_tl,
-                            _ => {
-                                let s1 = (prev_l < prev_t) as i32;
-                                let s2 = (prev_l < prev_tl) as i32;
-                                let s3 = (prev_t < prev_tl) as i32;
-                                v - (v <= prev_l + s1 + s2) as i32
-                                    - (v <= prev_t + s3 + 1 - s1) as i32
-                                    - (v <= prev_tl + 1 - s2 + 1 - s3) as i32
-                            }
-                        },
-                        2 => {
-                            let prev_l_or_t = prev_l + prev_t - prev_tl;
-                            match v {
-                                0 => prev_tl,
-                                1 => prev_l_or_t,
-                                _ => {
-                                    let s = (prev_l_or_t < prev_tl) as i32;
-                                    v - (v <= prev_l_or_t + s) as i32
-                                        - (v <= prev_tl + 1 - s) as i32
-                                }
-                            }
-                        }
-                        3 => match v {
-                            0 => prev_l,
-                            1 => prev_tl,
-                            _ => {
-                                let s = (prev_l < prev_tl) as i32;
-                                v - (v <= prev_l + s) as i32 - (v <= prev_tl + 1 - s) as i32
-                            }
-                        },
-                        4 => {
-                            if v == 0 {
-                                prev_l
-                            } else {
-                                v - (v <= prev_l) as i32
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
+                    let key = left | (top << 3) | (prev_tl << 6);
+                    let order = PALETTE_ORDERS[key as usize];
+                    let v = msac.decode_symbol_adapt_padded::<8>(
+                        cdf_m.pal_idx(pal_cdf_base, (order & 7) as usize),
+                        nsym,
+                    );
+                    let p = ((order >> (3 + 3 * v)) & 7) as i32;
                     scratch[(off + m as isize * strides[1]) as usize] = p as u8;
                     prev_l = p;
                     prev_tl = prev_t;
@@ -1388,6 +1404,65 @@ pub(crate) fn extend_warpmv(
 #[cfg(test)]
 mod tests {
     use super::read_pal_direction;
+
+    #[test]
+    fn palette_orders_match_neighbor_frequencies() {
+        for (key, &order) in super::PALETTE_ORDERS.iter().enumerate() {
+            let neighbors = [key & 7, (key >> 3) & 7, key >> 6];
+            let [left, top, diag] = neighbors;
+            let ctx = match (left == top, diag == left || diag == top) {
+                (false, false) => 1,
+                (false, true) => 2,
+                (true, false) => 3,
+                (true, true) => 4,
+            };
+            assert_eq!(order & 7, ctx);
+
+            let mut colors = [0, 1, 2, 3, 4, 5, 6, 7];
+            colors.sort_by_key(|color| {
+                let count = neighbors.iter().filter(|&c| c == color).count();
+                let first = neighbors.iter().position(|c| c == color);
+                (std::cmp::Reverse(count), first)
+            });
+            for (rank, color) in colors.into_iter().enumerate() {
+                assert_eq!(((order >> (3 + rank * 3)) & 7) as usize, color);
+            }
+        }
+    }
+
+    #[test]
+    fn palette_indices_match_original_scan_orders() {
+        // Packed 8x8 outputs from the original decoder. The first bit selects
+        // horizontal scanning for two colors and vertical for eight.
+        for (size, offset, expected) in [
+            (
+                2,
+                55,
+                [
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0x10, 1, 1,
+                    0x11, 0x11, 0x11, 0, 0x11, 0x11, 0x11,
+                ],
+            ),
+            (
+                8,
+                167,
+                [
+                    0x66, 0x66, 0x66, 0x66, 0x66, 0x16, 0x11, 0x11, 0x66, 0x16, 0x11, 0x11, 0x66,
+                    0x36, 0x23, 0x55, 0x67, 0x36, 0x33, 0x55, 0x47, 0x77, 0x31, 0x55, 0x27, 0x77,
+                    0x20, 0, 0x77, 0x77, 0x25, 0,
+                ],
+            ),
+        ] {
+            let input: [u8; 64] = std::array::from_fn(|i| (offset + i * 73) as u8);
+            let mut msac = crate::msac::MsacContextScalar::<true>::new(&input);
+            let mut cdf = crate::cdf::CdfContext::init_from_defaults(0).m;
+            let mut out = [0; 32];
+            let status =
+                super::read_pal_indices(&mut msac, &mut cdf, &mut out, &mut [0; 64], size, &[8; 4]);
+            assert_eq!(status, 0);
+            assert_eq!(out, expected);
+        }
+    }
 
     #[test]
     fn palette_direction_is_not_read_for_64px_blocks() {

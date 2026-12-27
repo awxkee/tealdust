@@ -196,6 +196,7 @@ impl Decoder {
             olk_refresh: [-1; 8],
             olk_co_vcl_refresh: [-1; 8],
             refs: Default::default(),
+            invalid_refs: 0,
             content_light: None,
             mastering_display: None,
             ci: None,
@@ -408,6 +409,7 @@ impl Decoder {
         self.ctx.olk_encountered = false;
         self.ctx.olk_refresh = [-1; 8];
         self.ctx.olk_co_vcl_refresh = [-1; 8];
+        self.ctx.invalid_refs = 0;
         self.ctx.frame_out.clear();
         self.ctx.frame_out.shrink_to_fit();
 

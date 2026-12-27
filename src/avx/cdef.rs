@@ -583,7 +583,6 @@ fn cdef_filter_block_8bpc_avx2_shape<
     let zero = _mm256_setzero_si256();
     let eight = _mm256_set1_epi16(8);
     let lowmask = _mm256_set1_epi16(0xff);
-    let dirs = &crate::tables::CDEF_DIRECTIONS;
     let pri_taps = [
         _mm256_set1_epi16(pri_tap as i16),
         _mm256_set1_epi16(((pri_tap & 3) | 2) as i16),
@@ -603,7 +602,7 @@ fn cdef_filter_block_8bpc_avx2_shape<
         };
         for k in 0..2 {
             if HAS_PRI {
-                let off = crate::cdef::cdef_dir_offset(dirs[dir + 2][k], tmp_stride);
+                let off = crate::cdef::cdef_band_tap(dir + 2, k, tmp_stride);
                 let p0 = load(off);
                 let p1 = load(-off);
                 let pri = _mm256_add_epi16(
@@ -617,8 +616,8 @@ fn cdef_filter_block_8bpc_avx2_shape<
                 }
             }
             if HAS_SEC {
-                let off1 = crate::cdef::cdef_dir_offset(dirs[dir + 4][k], tmp_stride);
-                let off2 = crate::cdef::cdef_dir_offset(dirs[dir][k], tmp_stride);
+                let off1 = crate::cdef::cdef_band_tap(dir + 4, k, tmp_stride);
+                let off2 = crate::cdef::cdef_band_tap(dir, k, tmp_stride);
                 let s0 = load(off1);
                 let s1 = load(-off1);
                 let s2 = load(off2);

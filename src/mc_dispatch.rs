@@ -969,6 +969,52 @@ pub(crate) fn resolve_warp_t_hbd() -> WarpHbdTfn {
 mod simd_vs_scalar {
     use super::*;
 
+    #[test]
+    fn integer_motion_copies_only_visible_pixels() {
+        let exec = crate::exec_context::ExecContext::new();
+        let mut scratch = Vec::new();
+        for w in [2, 4, 6, 8, 12, 16, 24, 32, 64, 128] {
+            for h in [1, 4, 17] {
+                for (ss, ds) in [(w, w), (w + 7, w + 3)] {
+                    // Misaligned origins and no padding after the last row.
+                    let src: Vec<_> = (0..5 + ss * (h - 1) + w).map(|i| (i * 29) as u8).collect();
+                    let mut expected = vec![0xa5; 3 + ds * (h - 1) + w];
+                    let mut dst = expected.clone();
+                    for y in 0..h {
+                        expected[3 + y * ds..][..w].copy_from_slice(&src[5 + y * ss..][..w]);
+                    }
+                    exec.put_bilin_8bpc_with_scratch(
+                        &mut dst[3..],
+                        ds,
+                        &src[5..],
+                        ss,
+                        w,
+                        h,
+                        0,
+                        0,
+                        &mut scratch,
+                    );
+                    assert_eq!(dst, expected);
+                    dst.fill(0xa5);
+                    exec.put_8tap_8bpc_with_scratch(
+                        &mut dst[3..],
+                        ds,
+                        &src,
+                        5,
+                        ss,
+                        w,
+                        h,
+                        0,
+                        0,
+                        0,
+                        &mut scratch,
+                    );
+                    assert_eq!(dst, expected);
+                }
+            }
+        }
+    }
+
     // Widths cover every SIMD width + remainder path; heights cover the
     // 4-tap (h <= 4) and 8-tap filter selection. Subpel positions sample
     // copy, edge phases and the 64-phase range used by filter -1.

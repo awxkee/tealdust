@@ -728,17 +728,6 @@ fn sse41_identity_scale(n: usize) -> i32 {
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-fn sse41_identity_i16x4_coeff_to_i32<const IS_RECT2: bool>(
-    coeff: &[i16],
-    off: usize,
-    scale: __m128i,
-) -> __m128i {
-    let v = sse41_load4_i16_coeff_packed_const::<IS_RECT2>(coeff, off);
-    _mm_mullo_epi32(_mm_cvtepi16_epi32(v), scale)
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
 fn sse41_identity_i16x4_scratch_to_i32(scratch: &[i16], off: usize, scale: __m128i) -> __m128i {
     let v = sse41_load4_i16_scratch(scratch, off);
     _mm_mullo_epi32(_mm_cvtepi16_epi32(v), scale)
@@ -2449,9 +2438,7 @@ fn tx_dequant_dense_sse41_i16_impl_const<const W: usize, const H: usize, const I
         let mut y = 0usize;
 
         if first_kind == crate::itx_2d::TX_KIND_IDENTITY {
-            y = sse41_fused_identity_pass::<W, H, IS_RECT2>(
-                coeff, nrows, rnd, sh, minv, maxv, scratch, y,
-            );
+            y = sse41_fused_identity_pass::<W, IS_RECT2>(coeff, nrows, rnd, sh, scratch);
         }
 
         if first_kind == crate::itx_2d::TX_KIND_DCT && W == 16 {
@@ -2575,30 +2562,35 @@ fn tx_dequant_dense_sse41_i16_impl_const<const W: usize, const H: usize, const I
 
 #[inline(never)]
 #[target_feature(enable = "sse4.1")]
-fn sse41_fused_identity_pass<const W: usize, const H: usize, const IS_RECT2: bool>(
-    coeff: &mut [i16],
+fn sse41_fused_identity_pass<const W: usize, const IS_RECT2: bool>(
+    coeff: &[i16],
     nrows: usize,
     rnd: __m128i,
     sh: __m128i,
-    minv: __m128i,
-    maxv: __m128i,
     scratch: &mut [i16],
-    mut y: usize,
 ) -> usize {
-    let scale = _mm_set1_epi32(sse41_identity_scale(W));
-    while y + 4 <= nrows {
-        let mut m = 0usize;
-        while m < W {
-            let a0 = sse41_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 0) * H, scale);
-            let a1 = sse41_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 1) * H, scale);
-            let a2 = sse41_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 2) * H, scale);
-            let a3 = sse41_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 3) * H, scale);
-            sse41_store4x4_i16_clip::<W>(scratch, y * W + m, a0, a1, a2, a3, rnd, sh, minv, maxv);
-            m += 4;
+    // Coefficients are in raster order here, like the scratch rows, and `nrows`
+    // is a multiple of 4, so there are at least 16 of them.
+    let scale = _mm_set1_epi16(sse41_identity_scale(W) as i16);
+    let n = nrows * W;
+    for (src, dst) in coeff[..n]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(scratch[..n].as_chunks_mut::<8>().0.iter_mut())
+    {
+        let mut v = unsafe { _mm_loadu_si128(src.as_ptr().cast()) };
+        if IS_RECT2 {
+            v = _mm_mulhrs_epi16(v, _mm_set1_epi16(0x5a80));
         }
-        y += 4;
+        let lo = _mm_mullo_epi16(v, scale);
+        let hi = _mm_mulhi_epi16(v, scale);
+        let a = _mm_sra_epi32(_mm_add_epi32(_mm_unpacklo_epi16(lo, hi), rnd), sh);
+        let b = _mm_sra_epi32(_mm_add_epi32(_mm_unpackhi_epi16(lo, hi), rnd), sh);
+        // The 8-bit row clip range is i16, so the saturating pack does the clip.
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_packs_epi32(a, b)) };
     }
-    y
+    nrows
 }
 
 #[inline(never)]

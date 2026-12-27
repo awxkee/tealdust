@@ -73,21 +73,27 @@ pub(crate) fn init_deblock_thr_lut_uv(
     let qmax = 255 + 48 * hbd;
     let seg = &frame_hdr.segmentation;
     let n = if seg.enabled != 0 { 8 } else { 1 };
+    let tip_output = frame_hdr.tip.frame_mode == 2;
+    // AVM final_qindex_ac (av2_q_clamped, base offset folded into the frame
+    // delta) plus the deblock offset. TIP-output frames use the plain sum.
+    let uv_qidx = |yac: i32, delta: i8, db_delta: i8| {
+        if tip_output {
+            yac + delta as i32
+        } else {
+            crate::quantizer::clip_qidx(yac, delta as i32, qmax) + 8 * db_delta as i32
+        }
+    };
     for i in 0..n {
         let yac = if seg.enabled != 0 {
             iclip(qidx + seg.d.delta_q[i] as i32, 0, qmax)
         } else {
             qidx
         };
-        // AVM final_qindex_ac (av2_q_clamped, base offset folded into the
-        // frame delta) plus the deblock offset.
-        let uac = crate::quantizer::clip_qidx(yac, frame_hdr.quant.uac_delta as i32, qmax)
-            + 8 * frame_hdr.deblock.delta_q_u as i32;
+        let uac = uv_qidx(yac, frame_hdr.quant.uac_delta, frame_hdr.deblock.delta_q_u);
         let uthr = deblock_thr_from_cache(thr_cache, hbd, uac);
         lut[0][0][i] = uthr[0];
         lut[0][1][i] = uthr[1];
-        let vac = crate::quantizer::clip_qidx(yac, frame_hdr.quant.vac_delta as i32, qmax)
-            + 8 * frame_hdr.deblock.delta_q_v as i32;
+        let vac = uv_qidx(yac, frame_hdr.quant.vac_delta, frame_hdr.deblock.delta_q_v);
         let vthr = deblock_thr_from_cache(thr_cache, hbd, vac);
         lut[1][0][i] = vthr[0];
         lut[1][1][i] = vthr[1];
@@ -314,7 +320,7 @@ fn deblock_bd<BD: BitDepth>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn deblock_h_sb64y_bd<BD: BitDepth>(
+pub(crate) fn deblock_h_sb64y_bd<BD: BitDepth, T: Thr>(
     bd: BD,
     exec: &crate::exec_context::ExecContext,
     dst: &mut [BD::Pixel],
@@ -322,46 +328,49 @@ pub(crate) fn deblock_h_sb64y_bd<BD: BitDepth>(
     stride: usize,
     vmask: &[u16],
     ll_mask: &[u16],
-    q_thr: &[u8],
-    side_thr: &[u8],
+    q_thr: &[T],
+    side_thr: &[T],
     edge: bool,
 ) {
-    if BD::BPC == 8 {
-        if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
-            if let Some(f) = exec.deblock_h_sb64y_8bpc {
-                unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+    // 16-bit thresholds only come up past the SIMD kernels' 8-bit tables.
+    if let (Some(q_thr), Some(side_thr)) = (T::narrow(q_thr), T::narrow(side_thr)) {
+        if BD::BPC == 8 {
+            if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
+                if let Some(f) = exec.deblock_h_sb64y_8bpc {
+                    unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+                    return;
+                }
+            }
+        } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
+            if let Some(f) = exec.deblock_h_sb64y_hbd {
+                unsafe {
+                    f(
+                        d16,
+                        dst_off,
+                        stride,
+                        vmask,
+                        ll_mask,
+                        q_thr,
+                        side_thr,
+                        edge,
+                        bd.bitdepth_max(),
+                    )
+                };
                 return;
             }
-        }
-    } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
-        if let Some(f) = exec.deblock_h_sb64y_hbd {
-            unsafe {
-                f(
-                    d16,
-                    dst_off,
-                    stride,
-                    vmask,
-                    ll_mask,
-                    q_thr,
-                    side_thr,
-                    edge,
-                    bd.bitdepth_max(),
-                )
-            };
+            crate::deblock_dispatch::deblock_h_sb64y_hbd_fast(
+                d16,
+                dst_off,
+                stride,
+                vmask,
+                ll_mask,
+                q_thr,
+                side_thr,
+                edge,
+                bd.bitdepth_max(),
+            );
             return;
         }
-        crate::deblock_dispatch::deblock_h_sb64y_hbd_fast(
-            d16,
-            dst_off,
-            stride,
-            vmask,
-            ll_mask,
-            q_thr,
-            side_thr,
-            edge,
-            bd.bitdepth_max(),
-        );
-        return;
     }
 
     let mut vm = vmask[0] as u32 | vmask[1] as u32 | vmask[2] as u32 | vmask[3] as u32;
@@ -386,8 +395,8 @@ pub(crate) fn deblock_h_sb64y_bd<BD: BitDepth>(
             exec,
             dst,
             (dst_off + qi * 4 * stride) as isize,
-            q_thr[qi] as u32,
-            side_thr[qi] as u32,
+            q_thr[qi].get(),
+            side_thr[qi].get(),
             stride as isize,
             1,
             max_width_pos,
@@ -401,7 +410,7 @@ pub(crate) fn deblock_h_sb64y_bd<BD: BitDepth>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn deblock_v_sb64y_bd<BD: BitDepth>(
+pub(crate) fn deblock_v_sb64y_bd<BD: BitDepth, T: Thr>(
     bd: BD,
     exec: &crate::exec_context::ExecContext,
     dst: &mut [BD::Pixel],
@@ -409,46 +418,49 @@ pub(crate) fn deblock_v_sb64y_bd<BD: BitDepth>(
     stride: usize,
     vmask: &[u16],
     ll_mask: &[u16],
-    q_thr: &[u8],
-    side_thr: &[u8],
+    q_thr: &[T],
+    side_thr: &[T],
     edge: bool,
 ) {
-    if BD::BPC == 8 {
-        if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
-            if let Some(f) = exec.deblock_v_sb64y_8bpc {
-                unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+    // 16-bit thresholds only come up past the SIMD kernels' 8-bit tables.
+    if let (Some(q_thr), Some(side_thr)) = (T::narrow(q_thr), T::narrow(side_thr)) {
+        if BD::BPC == 8 {
+            if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
+                if let Some(f) = exec.deblock_v_sb64y_8bpc {
+                    unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+                    return;
+                }
+            }
+        } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
+            if let Some(f) = exec.deblock_v_sb64y_hbd {
+                unsafe {
+                    f(
+                        d16,
+                        dst_off,
+                        stride,
+                        vmask,
+                        ll_mask,
+                        q_thr,
+                        side_thr,
+                        edge,
+                        bd.bitdepth_max(),
+                    )
+                };
                 return;
             }
-        }
-    } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
-        if let Some(f) = exec.deblock_v_sb64y_hbd {
-            unsafe {
-                f(
-                    d16,
-                    dst_off,
-                    stride,
-                    vmask,
-                    ll_mask,
-                    q_thr,
-                    side_thr,
-                    edge,
-                    bd.bitdepth_max(),
-                )
-            };
+            crate::deblock_dispatch::deblock_v_sb64y_hbd_fast(
+                d16,
+                dst_off,
+                stride,
+                vmask,
+                ll_mask,
+                q_thr,
+                side_thr,
+                edge,
+                bd.bitdepth_max(),
+            );
             return;
         }
-        crate::deblock_dispatch::deblock_v_sb64y_hbd_fast(
-            d16,
-            dst_off,
-            stride,
-            vmask,
-            ll_mask,
-            q_thr,
-            side_thr,
-            edge,
-            bd.bitdepth_max(),
-        );
-        return;
     }
 
     let mut vm = vmask[0] as u32 | vmask[1] as u32 | vmask[2] as u32 | vmask[3] as u32;
@@ -473,8 +485,8 @@ pub(crate) fn deblock_v_sb64y_bd<BD: BitDepth>(
             exec,
             dst,
             (dst_off + qi * 4) as isize,
-            q_thr[qi] as u32,
-            side_thr[qi] as u32,
+            q_thr[qi].get(),
+            side_thr[qi].get(),
             1,
             stride as isize,
             max_width_pos,
@@ -488,7 +500,7 @@ pub(crate) fn deblock_v_sb64y_bd<BD: BitDepth>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn deblock_h_sb64uv_bd<BD: BitDepth>(
+pub(crate) fn deblock_h_sb64uv_bd<BD: BitDepth, T: Thr>(
     bd: BD,
     exec: &crate::exec_context::ExecContext,
     dst: &mut [BD::Pixel],
@@ -496,46 +508,49 @@ pub(crate) fn deblock_h_sb64uv_bd<BD: BitDepth>(
     stride: usize,
     vmask: &[u16],
     ll_mask: &[u16],
-    q_thr: &[u8],
-    side_thr: &[u8],
+    q_thr: &[T],
+    side_thr: &[T],
     edge: bool,
 ) {
-    if BD::BPC == 8 {
-        if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
-            if let Some(f) = exec.deblock_h_sb64uv_8bpc {
-                unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+    // 16-bit thresholds only come up past the SIMD kernels' 8-bit tables.
+    if let (Some(q_thr), Some(side_thr)) = (T::narrow(q_thr), T::narrow(side_thr)) {
+        if BD::BPC == 8 {
+            if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
+                if let Some(f) = exec.deblock_h_sb64uv_8bpc {
+                    unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+                    return;
+                }
+            }
+        } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
+            if let Some(f) = exec.deblock_h_sb64uv_hbd {
+                unsafe {
+                    f(
+                        d16,
+                        dst_off,
+                        stride,
+                        vmask,
+                        ll_mask,
+                        q_thr,
+                        side_thr,
+                        edge,
+                        bd.bitdepth_max(),
+                    )
+                };
                 return;
             }
-        }
-    } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
-        if let Some(f) = exec.deblock_h_sb64uv_hbd {
-            unsafe {
-                f(
-                    d16,
-                    dst_off,
-                    stride,
-                    vmask,
-                    ll_mask,
-                    q_thr,
-                    side_thr,
-                    edge,
-                    bd.bitdepth_max(),
-                )
-            };
+            crate::deblock_dispatch::deblock_h_sb64uv_hbd_fast(
+                d16,
+                dst_off,
+                stride,
+                vmask,
+                ll_mask,
+                q_thr,
+                side_thr,
+                edge,
+                bd.bitdepth_max(),
+            );
             return;
         }
-        crate::deblock_dispatch::deblock_h_sb64uv_hbd_fast(
-            d16,
-            dst_off,
-            stride,
-            vmask,
-            ll_mask,
-            q_thr,
-            side_thr,
-            edge,
-            bd.bitdepth_max(),
-        );
-        return;
     }
 
     let mut vm = vmask[0] as u32 | vmask[1] as u32 | vmask[2] as u32;
@@ -558,8 +573,8 @@ pub(crate) fn deblock_h_sb64uv_bd<BD: BitDepth>(
             exec,
             dst,
             (dst_off + qi * 4 * stride) as isize,
-            q_thr[qi] as u32,
-            side_thr[qi] as u32,
+            q_thr[qi].get(),
+            side_thr[qi].get(),
             stride as isize,
             1,
             max_width_pos,
@@ -573,7 +588,7 @@ pub(crate) fn deblock_h_sb64uv_bd<BD: BitDepth>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn deblock_v_sb64uv_bd<BD: BitDepth>(
+pub(crate) fn deblock_v_sb64uv_bd<BD: BitDepth, T: Thr>(
     bd: BD,
     exec: &crate::exec_context::ExecContext,
     dst: &mut [BD::Pixel],
@@ -581,46 +596,49 @@ pub(crate) fn deblock_v_sb64uv_bd<BD: BitDepth>(
     stride: usize,
     vmask: &[u16],
     ll_mask: &[u16],
-    q_thr: &[u8],
-    side_thr: &[u8],
+    q_thr: &[T],
+    side_thr: &[T],
     edge: bool,
 ) {
-    if BD::BPC == 8 {
-        if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
-            if let Some(f) = exec.deblock_v_sb64uv_8bpc {
-                unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+    // 16-bit thresholds only come up past the SIMD kernels' 8-bit tables.
+    if let (Some(q_thr), Some(side_thr)) = (T::narrow(q_thr), T::narrow(side_thr)) {
+        if BD::BPC == 8 {
+            if let Some(d8) = <BD::Pixel as Pixel>::try_as_u8_slice_mut(dst) {
+                if let Some(f) = exec.deblock_v_sb64uv_8bpc {
+                    unsafe { f(d8, dst_off, stride, vmask, ll_mask, q_thr, side_thr, edge) };
+                    return;
+                }
+            }
+        } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
+            if let Some(f) = exec.deblock_v_sb64uv_hbd {
+                unsafe {
+                    f(
+                        d16,
+                        dst_off,
+                        stride,
+                        vmask,
+                        ll_mask,
+                        q_thr,
+                        side_thr,
+                        edge,
+                        bd.bitdepth_max(),
+                    )
+                };
                 return;
             }
-        }
-    } else if let Some(d16) = <BD::Pixel as Pixel>::try_as_u16_slice_mut(dst) {
-        if let Some(f) = exec.deblock_v_sb64uv_hbd {
-            unsafe {
-                f(
-                    d16,
-                    dst_off,
-                    stride,
-                    vmask,
-                    ll_mask,
-                    q_thr,
-                    side_thr,
-                    edge,
-                    bd.bitdepth_max(),
-                )
-            };
+            crate::deblock_dispatch::deblock_v_sb64uv_hbd_fast(
+                d16,
+                dst_off,
+                stride,
+                vmask,
+                ll_mask,
+                q_thr,
+                side_thr,
+                edge,
+                bd.bitdepth_max(),
+            );
             return;
         }
-        crate::deblock_dispatch::deblock_v_sb64uv_hbd_fast(
-            d16,
-            dst_off,
-            stride,
-            vmask,
-            ll_mask,
-            q_thr,
-            side_thr,
-            edge,
-            bd.bitdepth_max(),
-        );
-        return;
     }
 
     let mut vm = vmask[0] as u32 | vmask[1] as u32 | vmask[2] as u32;
@@ -643,8 +661,8 @@ pub(crate) fn deblock_v_sb64uv_bd<BD: BitDepth>(
             exec,
             dst,
             (dst_off + qi * 4) as isize,
-            q_thr[qi] as u32,
-            side_thr[qi] as u32,
+            q_thr[qi].get(),
+            side_thr[qi].get(),
             1,
             stride as isize,
             max_width_pos,
@@ -774,13 +792,98 @@ pub(crate) struct DeblockCtx<'a> {
     pub(crate) no_lf_across_tiles: bool,
 }
 
+/// Storage of deblock thresholds. The SIMD kernels work on bytes, which is
+/// enough except for the largest high bitdepth quantizers, where `q_thr` goes
+/// up to 480; bands with such a quantizer use `u16` and the scalar setup.
+pub(crate) trait Thr: Copy + Default {
+    fn new(v: u32) -> Self;
+    fn get(self) -> u32;
+    fn narrow(s: &[Self]) -> Option<&[u8]>;
+    fn narrow_mut<const N: usize>(s: &mut [Self; N]) -> Option<&mut [u8; N]>;
+}
+
+impl Thr for u8 {
+    #[inline(always)]
+    fn new(v: u32) -> Self {
+        debug_assert!(v <= 255);
+        v as u8
+    }
+    #[inline(always)]
+    fn get(self) -> u32 {
+        self as u32
+    }
+    #[inline(always)]
+    fn narrow(s: &[Self]) -> Option<&[u8]> {
+        Some(s)
+    }
+    #[inline(always)]
+    fn narrow_mut<const N: usize>(s: &mut [Self; N]) -> Option<&mut [u8; N]> {
+        Some(s)
+    }
+}
+
+impl Thr for u16 {
+    #[inline(always)]
+    fn new(v: u32) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn get(self) -> u32 {
+        self as u32
+    }
+    #[inline(always)]
+    fn narrow(_: &[Self]) -> Option<&[u8]> {
+        None
+    }
+    #[inline(always)]
+    fn narrow_mut<const N: usize>(_: &mut [Self; N]) -> Option<&mut [u8; N]> {
+        None
+    }
+}
+
+/// Whether a threshold used by the 64px band `y64` (or by the band above, for
+/// its top edge) may not fit in a byte.
+fn has_wide_thr(ctx: &DeblockCtx, y64: i32) -> bool {
+    if ctx.hbd == 0 {
+        return false;
+    }
+    let hdr = ctx.frame_hdr;
+    let db = &hdr.deblock;
+    let seg = if hdr.segmentation.enabled != 0 {
+        hdr.segmentation.d.delta_q.iter().map(|&d| d as i32).max()
+    } else {
+        None
+    };
+    let y_delta = 8 * db.delta_q_y[0].max(db.delta_q_y[1]) as i32;
+    let u_delta = hdr.quant.uac_delta as i32 + 8 * (db.delta_q_u as i32).max(0);
+    let v_delta = hdr.quant.vac_delta as i32 + 8 * (db.delta_q_v as i32).max(0);
+    let extra = seg.unwrap_or(0).max(0) + y_delta.max(u_delta).max(v_delta).max(0);
+    let band_max = |row: usize, y64: i32| {
+        let base = ((y64 & 3) << 2) as usize;
+        let end = (row + ctx.sb256w as usize).min(ctx.mask.len());
+        let q = |m: &Av2Filter| m.qidx[base..base + 4].iter().map(|&q| q as i32).max();
+        ctx.mask.get(row..end)?.iter().filter_map(q).max()
+    };
+    let above = if y64 > 0 {
+        let up = if y64 & 3 == 0 { ctx.sb256w as usize } else { 0 };
+        ctx.mask_row
+            .checked_sub(up)
+            .and_then(|row| band_max(row, y64 - 1))
+    } else {
+        None
+    };
+    band_max(ctx.mask_row, y64)
+        .max(above)
+        .is_some_and(|q| deblock_thr_from_cache(ctx.exec.deblock_thr_cache, ctx.hbd, q + extra)[0] > 255)
+}
+
 /// Sub-PU shift for a (q_thr, side_thr) pair; a zero side_thr disables
 /// filtering, so q_thr is zeroed with it (dav2d `apply_sub_pu`).
 #[inline(always)]
-fn apply_sub_pu(q_thr: u32, side_thr: u32, subpu: u32) -> (u8, u8) {
+fn apply_sub_pu<T: Thr>(q_thr: u32, side_thr: u32, subpu: u32) -> (T, T) {
     let q = q_thr >> subpu;
     let side = side_thr >> subpu;
-    ((if side != 0 { q } else { 0 }) as u8, side as u8)
+    (T::new(if side != 0 { q } else { 0 }), T::new(side))
 }
 
 #[inline]
@@ -887,38 +990,44 @@ fn mask_has_chroma_row(
 }
 
 #[inline(always)]
-fn fill_left_thr_from_lut(
-    left_q_thr: &mut [u8; 16],
-    left_side_thr: &mut [u8; 16],
+fn fill_left_thr_from_lut<T: Thr>(
+    left_q_thr: &mut [T; 16],
+    left_side_thr: &mut [T; 16],
     lut: &[[u32; 16]; 2],
     h4: usize,
 ) {
-    let q = lut[0][0] as u8;
-    let side = lut[1][0] as u8;
+    let q = T::new(lut[0][0]);
+    let side = T::new(lut[1][0]);
     left_q_thr[..h4].fill(q);
     left_side_thr[..h4].fill(side);
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn setup_thr_cols(
+fn setup_thr_cols<T: Thr>(
     exec: &crate::exec_context::ExecContext,
-    q_thr_dst: &mut [u8; 256],
-    side_thr_dst: &mut [u8; 256],
+    q_thr_dst: &mut [T; 256],
+    side_thr_dst: &mut [T; 256],
     segmap: &[u8],
     seg_off: isize,
     seg_stride: isize,
     mask: &[[[u16; 4]; 5]; 64],
     bx4_base: usize,
     thr_lut: &[[u32; 16]; 2],
-    left_q_thr: &mut [u8; 16],
-    left_side_thr: &mut [u8; 16],
+    left_q_thr: &mut [T; 16],
+    left_side_thr: &mut [T; 16],
     y64: i32,
     ss_ver: i32,
     w4: i32,
     h4: i32,
 ) {
-    if let Some(f) = exec.setup_thr_cols_seg_8bpc {
+    if let (Some(f), Some(q_thr_dst), Some(side_thr_dst), Some(left_q_thr), Some(left_side_thr)) = (
+        exec.setup_thr_cols_seg_8bpc,
+        T::narrow_mut(q_thr_dst),
+        T::narrow_mut(side_thr_dst),
+        T::narrow_mut(left_q_thr),
+        T::narrow_mut(left_side_thr),
+    ) {
         unsafe {
             f(
                 q_thr_dst,
@@ -964,8 +1073,8 @@ fn setup_thr_cols(
         .take(h)
         .enumerate()
     {
-        let mut prev_q_thr = i32::from(*left_q);
-        let mut prev_side_thr = i32::from(*left_side);
+        let mut prev_q_thr = left_q.get() as i32;
+        let mut prev_side_thr = left_side.get() as i32;
 
         // One segmap bounds check per row instead of one per coefficient.
         let row_start = (seg_off + y4 as isize * seg_stride) as usize;
@@ -1003,17 +1112,17 @@ fn setup_thr_cols(
             prev_side_thr = cur_side_thr;
         }
 
-        *left_q = prev_q_thr as u8;
-        *left_side = prev_side_thr as u8;
+        *left_q = T::new(prev_q_thr as u32);
+        *left_side = T::new(prev_side_thr as u32);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn setup_thr_cols_simple(
+fn setup_thr_cols_simple<T: Thr>(
     exec: &crate::exec_context::ExecContext,
-    q_thr_dst: &mut [u8; 256],
-    side_thr_dst: &mut [u8; 256],
+    q_thr_dst: &mut [T; 256],
+    side_thr_dst: &mut [T; 256],
     mask: &[[[u16; 4]; 5]; 64],
     bx4_base: usize,
     thr_lut: &[[u32; 16]; 2],
@@ -1022,7 +1131,11 @@ fn setup_thr_cols_simple(
     w4: i32,
     h4: i32,
 ) {
-    if let Some(f) = exec.setup_thr_cols_simple_8bpc {
+    if let (Some(f), Some(q_thr_dst), Some(side_thr_dst)) = (
+        exec.setup_thr_cols_simple_8bpc,
+        T::narrow_mut(q_thr_dst),
+        T::narrow_mut(side_thr_dst),
+    ) {
         unsafe {
             f(
                 q_thr_dst,
@@ -1065,21 +1178,27 @@ fn setup_thr_cols_simple(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn setup_thr_cols_dq(
+fn setup_thr_cols_dq<T: Thr>(
     exec: &crate::exec_context::ExecContext,
-    q_thr_dst: &mut [u8; 256],
-    side_thr_dst: &mut [u8; 256],
+    q_thr_dst: &mut [T; 256],
+    side_thr_dst: &mut [T; 256],
     mask: &[[[u16; 4]; 5]; 64],
     bx4_base: usize,
     thr_lut: &[[u32; 16]; 2],
-    left_q_thr: &mut [u8; 16],
-    left_side_thr: &mut [u8; 16],
+    left_q_thr: &mut [T; 16],
+    left_side_thr: &mut [T; 16],
     y64: i32,
     ss_ver: i32,
     w4: i32,
     h4: i32,
 ) {
-    if let Some(f) = exec.setup_thr_cols_dq_8bpc {
+    if let (Some(f), Some(q_thr_dst), Some(side_thr_dst), Some(left_q_thr), Some(left_side_thr)) = (
+        exec.setup_thr_cols_dq_8bpc,
+        T::narrow_mut(q_thr_dst),
+        T::narrow_mut(side_thr_dst),
+        T::narrow_mut(left_q_thr),
+        T::narrow_mut(left_side_thr),
+    ) {
         unsafe {
             f(
                 q_thr_dst,
@@ -1121,8 +1240,8 @@ fn setup_thr_cols_dq(
         let side_out = side_thr_dst[y4..].iter_mut().step_by(16).take(w);
         let first_subpu = 3 * (((mask_cols[0][4][mask_idx] >> shift) & 1) as u32);
         let (first_q, first_side) = apply_sub_pu(
-            edge_thr(q as i32, i32::from(left_q_thr[y4])) as u32,
-            edge_thr(side as i32, i32::from(left_side_thr[y4])) as u32,
+            edge_thr(q as i32, left_q_thr[y4].get() as i32) as u32,
+            edge_thr(side as i32, left_side_thr[y4].get() as i32) as u32,
             first_subpu,
         );
 
@@ -1138,17 +1257,17 @@ fn setup_thr_cols_dq(
             }
         }
 
-        left_q_thr[y4] = q as u8;
-        left_side_thr[y4] = side as u8;
+        left_q_thr[y4] = T::new(q as u32);
+        left_side_thr[y4] = T::new(side as u32);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn setup_thr_rows_simple(
+fn setup_thr_rows_simple<T: Thr>(
     exec: &crate::exec_context::ExecContext,
-    q_thr_dst: &mut [u8; 256],
-    side_thr_dst: &mut [u8; 256],
+    q_thr_dst: &mut [T; 256],
+    side_thr_dst: &mut [T; 256],
     mask: &[[[u16; 4]; 5]; 64],
     starty4: usize,
     thr_lut: &[[u32; 16]; 2],
@@ -1157,7 +1276,11 @@ fn setup_thr_rows_simple(
     w4: i32,
     h4: i32,
 ) {
-    if let Some(f) = exec.setup_thr_rows_simple_8bpc {
+    if let (Some(f), Some(q_thr_dst), Some(side_thr_dst)) = (
+        exec.setup_thr_rows_simple_8bpc,
+        T::narrow_mut(q_thr_dst),
+        T::narrow_mut(side_thr_dst),
+    ) {
         unsafe {
             f(
                 q_thr_dst,
@@ -1206,10 +1329,10 @@ fn setup_thr_rows_simple(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn setup_thr_rows_dq(
+fn setup_thr_rows_dq<T: Thr>(
     exec: &crate::exec_context::ExecContext,
-    q_thr_dst: &mut [u8; 256],
-    side_thr_dst: &mut [u8; 256],
+    q_thr_dst: &mut [T; 256],
+    side_thr_dst: &mut [T; 256],
     mask: &[[[u16; 4]; 5]; 64],
     starty4: usize,
     thr_lut: &[[u32; 16]; 2],
@@ -1220,7 +1343,11 @@ fn setup_thr_rows_dq(
     w4: i32,
     h4: i32,
 ) {
-    if let Some(f) = exec.setup_thr_rows_dq_8bpc {
+    if let (Some(f), Some(q_thr_dst), Some(side_thr_dst)) = (
+        exec.setup_thr_rows_dq_8bpc,
+        T::narrow_mut(q_thr_dst),
+        T::narrow_mut(side_thr_dst),
+    ) {
         unsafe {
             f(
                 q_thr_dst,
@@ -1256,8 +1383,8 @@ fn setup_thr_rows_dq(
     let side = thr_lut[1][0];
     let mask_rows = &mask[starty4..starty4 + h];
 
-    let mut above_q = [0u8; 16];
-    let mut above_side = [0u8; 16];
+    let mut above_q = [T::default(); 16];
+    let mut above_side = [T::default(); 16];
     if let Some(above_lut) = above_thr_lut {
         if let Some((aseg, aoff)) = above_seg {
             let aoff = usize::try_from(aoff).expect("negative above segment offset");
@@ -1265,12 +1392,12 @@ fn setup_thr_rows_dq(
             for (x4, &seg) in aseg[aoff..aoff + w].iter().enumerate() {
                 let seg_id = usize::from(seg);
                 assert!(seg_id < 16);
-                above_q[x4] = above_lut[0][seg_id] as u8;
-                above_side[x4] = above_lut[1][seg_id] as u8;
+                above_q[x4] = T::new(above_lut[0][seg_id]);
+                above_side[x4] = T::new(above_lut[1][seg_id]);
             }
         } else {
-            above_q[..w].fill(above_lut[0][0] as u8);
-            above_side[..w].fill(above_lut[1][0] as u8);
+            above_q[..w].fill(T::new(above_lut[0][0]));
+            above_side[..w].fill(T::new(above_lut[1][0]));
         }
     }
 
@@ -1289,8 +1416,8 @@ fn setup_thr_rows_dq(
             let subpu = 3 * (((mask_row[4][mask_idx] >> (mask_shift + x4 as u32)) & 1) as u32);
             (*q_dst, *side_dst) = if y4 == 0 {
                 apply_sub_pu(
-                    edge_thr(q as i32, i32::from(above_q[x4])) as u32,
-                    edge_thr(side as i32, i32::from(above_side[x4])) as u32,
+                    edge_thr(q as i32, above_q[x4].get() as i32) as u32,
+                    edge_thr(side as i32, above_side[x4].get() as i32) as u32,
                     subpu,
                 )
             } else {
@@ -1303,10 +1430,10 @@ fn setup_thr_rows_dq(
 /// Port of `setup_thr_rows_sb64`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn setup_thr_rows(
+fn setup_thr_rows<T: Thr>(
     exec: &crate::exec_context::ExecContext,
-    q_thr_dst: &mut [u8; 256],
-    side_thr_dst: &mut [u8; 256],
+    q_thr_dst: &mut [T; 256],
+    side_thr_dst: &mut [T; 256],
     segmap: &[u8],
     seg_off: isize,
     seg_stride: isize,
@@ -1320,7 +1447,11 @@ fn setup_thr_rows(
     w4: i32,
     h4: i32,
 ) {
-    if let Some(f) = exec.setup_thr_rows_seg_8bpc {
+    if let (Some(f), Some(q_thr_dst), Some(side_thr_dst)) = (
+        exec.setup_thr_rows_seg_8bpc,
+        T::narrow_mut(q_thr_dst),
+        T::narrow_mut(side_thr_dst),
+    ) {
         unsafe {
             f(
                 q_thr_dst,
@@ -1371,12 +1502,8 @@ fn setup_thr_rows(
             let seg_id = usize::from(seg);
             assert!(seg_id < 16);
 
-            // Keep original semantics:
-            //
-            // above_q_thr[x4] = above_lut[0][seg_id] as u8;
-            // prev_q_thr = above_q_thr[x4] as i32;
-            *q_prev = (above_q_lut[seg_id] as u8) as i32;
-            *side_prev = (above_side_lut[seg_id] as u8) as i32;
+            *q_prev = above_q_lut[seg_id] as i32;
+            *side_prev = above_side_lut[seg_id] as i32;
         }
     }
 
@@ -1518,7 +1645,7 @@ fn clamp_seam_levels(m: &mut [u16], nb: &[u8]) {
 /// Port of `deblock_sbrow64_cols` (single-tile). `p_*` are whole planes; the
 /// `*_off` are byte offsets to this 64-row band's first pixel.
 #[allow(clippy::too_many_arguments)]
-fn deblock64_cols<BD: BitDepth>(
+fn deblock64_cols<BD: BitDepth, T: Thr>(
     bd: BD,
     ctx: &DeblockCtx,
     p_y: &mut [BD::Pixel],
@@ -1552,11 +1679,11 @@ fn deblock64_cols<BD: BitDepth>(
     if ctx.frame_hdr.deblock.level_y[0] != 0 {
         let mut l_qidx = -1i32;
         let mut lut = [[0u32; 16]; 2];
-        let mut left_q_thr = [0u8; 16];
-        let mut left_side_thr = [0u8; 16];
+        let mut left_q_thr = [T::default(); 16];
+        let mut left_side_thr = [T::default(); 16];
         let mut ll_mask = [0u16; 17];
-        let mut q_thr = [0u8; 256];
-        let mut side_thr = [0u8; 256];
+        let mut q_thr = [T::default(); 256];
+        let mut side_thr = [T::default(); 256];
         let n64 = (ctx.bw + 15) >> 4;
         for x64 in 0..n64 {
             let col_seam = tile_col_seam(ctx, x64);
@@ -1717,11 +1844,11 @@ fn deblock64_cols<BD: BitDepth>(
     };
     let mut prev_qidx = -1i32;
     let mut lut = [[[0u32; 16]; 2]; 2];
-    let mut left_q_thr = [[0u8; 16]; 2];
-    let mut left_side_thr = [[0u8; 16]; 2];
+    let mut left_q_thr = [[T::default(); 16]; 2];
+    let mut left_side_thr = [[T::default(); 16]; 2];
     let mut ll_mask = [0u16; 17];
-    let mut q_thr = [[0u8; 256]; 2];
-    let mut side_thr = [[0u8; 256]; 2];
+    let mut q_thr = [[T::default(); 256]; 2];
+    let mut side_thr = [[T::default(); 256]; 2];
     let n64 = (ctx.bw + 15) >> 4;
     let apply_u = ctx.frame_hdr.deblock.level_u != 0;
     let apply_v = ctx.frame_hdr.deblock.level_v != 0;
@@ -1891,7 +2018,7 @@ fn deblock64_cols<BD: BitDepth>(
 
 /// Port of `deblock_sbrow64_rows` (single-tile).
 #[allow(clippy::too_many_arguments)]
-fn deblock64_rows<BD: BitDepth>(
+fn deblock64_rows<BD: BitDepth, T: Thr>(
     bd: BD,
     ctx: &DeblockCtx,
     p_y: &mut [BD::Pixel],
@@ -1938,8 +2065,8 @@ fn deblock64_rows<BD: BitDepth>(
         let mut lut = [[0u32; 16]; 2];
         let mut a_lut = [[0u32; 16]; 2];
         let mut ll_mask = [0u16; 17];
-        let mut q_thr = [0u8; 256];
-        let mut side_thr = [0u8; 256];
+        let mut q_thr = [T::default(); 256];
+        let mut side_thr = [T::default(); 256];
         let n64 = (ctx.bw + 15) >> 4;
         for x64 in 0..n64 {
             let col = lflvl_row + (x64 >> 2) as usize;
@@ -2110,8 +2237,8 @@ fn deblock64_rows<BD: BitDepth>(
     let mut lut = [[[0u32; 16]; 2]; 2];
     let mut a_lut = [[[0u32; 16]; 2]; 2];
     let mut ll_mask = [0u16; 17];
-    let mut q_thr = [[0u8; 256]; 2];
-    let mut side_thr = [[0u8; 256]; 2];
+    let mut q_thr = [[T::default(); 256]; 2];
+    let mut side_thr = [[T::default(); 256]; 2];
     let n64 = (ctx.bw + 15) >> 4;
     let apply_u = ctx.frame_hdr.deblock.level_u != 0;
     let apply_v = ctx.frame_hdr.deblock.level_v != 0;
@@ -2308,7 +2435,11 @@ pub(crate) fn deblock_sb64_cols<BD: BitDepth>(
     uv_off: usize,
     by64: i32,
 ) {
-    deblock64_cols(bd, ctx, p_y, y_off, p_u, p_v, uv_off, by64);
+    if has_wide_thr(ctx, by64) {
+        deblock64_cols::<BD, u16>(bd, ctx, p_y, y_off, p_u, p_v, uv_off, by64);
+    } else {
+        deblock64_cols::<BD, u8>(bd, ctx, p_y, y_off, p_u, p_v, uv_off, by64);
+    }
 }
 
 /// Deblock exactly one 64px-high band. This mirrors dav2d's
@@ -2324,7 +2455,11 @@ pub(crate) fn deblock_sb64_rows<BD: BitDepth>(
     uv_off: usize,
     by64: i32,
 ) {
-    deblock64_rows(bd, ctx, p_y, y_off, p_u, p_v, uv_off, by64);
+    if has_wide_thr(ctx, by64) {
+        deblock64_rows::<BD, u16>(bd, ctx, p_y, y_off, p_u, p_v, uv_off, by64);
+    } else {
+        deblock64_rows::<BD, u8>(bd, ctx, p_y, y_off, p_u, p_v, uv_off, by64);
+    }
 }
 
 pub(crate) fn copy_db_8bpc(
