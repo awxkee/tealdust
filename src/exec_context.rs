@@ -330,6 +330,10 @@ impl ExecContext {
         my: i32,
         scratch: &mut Vec<i16>,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if mx == 0 && my == 0 {
+            return copy_prediction(dst, dst_stride, src, src_stride, w, h);
+        }
         let mid = Self::inter_tmp(scratch, mc_dispatch::inter_bilin_8bpc_tmp_len(w, h, mx, my));
         unsafe { (self.put_bilin_8bpc)(dst, dst_stride, src, src_stride, w, h, mx, my, mid) };
     }
@@ -368,6 +372,10 @@ impl ExecContext {
         filter: i32,
         scratch: &mut Vec<i16>,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if mx == 0 && my == 0 {
+            return copy_prediction(dst, dst_stride, &src[src_off..], src_stride, w, h);
+        }
         let mid = Self::inter_tmp(
             scratch,
             mc_dispatch::inter_8tap_8bpc_tmp_len(w, h, mx, my, filter),
@@ -648,6 +656,43 @@ impl ExecContext {
                     (self.ipred_dip_hbd)(dst, stride, edge, edge_o, w, h, angle, bitdepth_max)
                 }
                 _ => (self.ipred_dc_128_hbd)(dst, stride, w, h, bitdepth_max),
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+/// Copy an integer-pixel prediction. Dispatch once per block so LLVM can
+/// lower the common row sizes to fixed-width loads and stores.
+fn copy_prediction(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+) {
+    #[inline(always)]
+    fn rows<const W: usize>(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, h: usize) {
+        for y in 0..h {
+            dst[y * ds..][..W].copy_from_slice(&src[y * ss..][..W]);
+        }
+    }
+    match w {
+        2 => rows::<2>(dst, dst_stride, src, src_stride, h),
+        4 => rows::<4>(dst, dst_stride, src, src_stride, h),
+        8 => rows::<8>(dst, dst_stride, src, src_stride, h),
+        16 => rows::<16>(dst, dst_stride, src, src_stride, h),
+        32 => rows::<32>(dst, dst_stride, src, src_stride, h),
+        64 => rows::<64>(dst, dst_stride, src, src_stride, h),
+        128 => rows::<128>(dst, dst_stride, src, src_stride, h),
+        _ => {
+            for (d, s) in dst
+                .chunks_mut(dst_stride)
+                .zip(src.chunks(src_stride))
+                .take(h)
+            {
+                d[..w].copy_from_slice(&s[..w]);
             }
         }
     }

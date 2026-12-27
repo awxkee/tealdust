@@ -836,8 +836,11 @@ where
         && (frame_mode == 1 || tip_subpel == crate::headers::FilterMode::Sharp8Tap as u8);
     // AVM `is_refinemv_allowed_tip_blocks`: DMVR needs the sequence tool,
     // TIP-as-reference and equal-distance references.
-    let refine =
-        opfl && recon.seq_hdr.refine_mv && frame_mode == 1 && fi.refdist[r0] == -fi.refdist[r1];
+    let refine = opfl
+        && recon.seq_hdr.refine_mv
+        && frame_mode == 1
+        && fi.refdist[r0] != 0
+        && fi.refdist[r0] == -fi.refdist[r1];
     let bw4_full = BLOCK_DIMENSIONS[bs as u8 as usize][0] as i32;
     let bh4_full = BLOCK_DIMENSIONS[bs as u8 as usize][1] as i32;
     let is_256 = bs == BlockSize::Bs256x256;

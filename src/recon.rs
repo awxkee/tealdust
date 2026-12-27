@@ -1469,6 +1469,8 @@ fn decode_coefs_idtx<C: Coeff, const UPDATE_CDF: bool, M: MsacReader<UPDATE_CDF>
     let t_dim = &TXFM_DIMENSIONS[p.tx];
     let cf_max = !((!127u32) << p.bitdepth) as i32;
     let scan = SCANS[p.tx];
+    // Identity first transform: coefficients are stored untransposed.
+    let cf_shift = slw + 2;
     let mut cul_level: u32 = 0;
     let mut hr_avg: i32 = 0;
     let mut dc_sign_level: u32 = 1 << 6;
@@ -1495,7 +1497,7 @@ fn decode_coefs_idtx<C: Coeff, const UPDATE_CDF: bool, M: MsacReader<UPDATE_CDF>
     let rc = scan[bob as usize] as usize;
     let x = rc >> shift;
     let y = rc & mask;
-    cf[rc] = C::from_i32(tok);
+    cf[(y << cf_shift) | x] = C::from_i32(tok);
     levels[(1 + x) * stride + (y + 1)] = tok as i8;
 
     for i in (bob + 1)..(sz + 1) {
@@ -1513,22 +1515,23 @@ fn decode_coefs_idtx<C: Coeff, const UPDATE_CDF: bool, M: MsacReader<UPDATE_CDF>
                 .decode_symbol_adapt_n_padded::<3, 4>(coef.br_y_tok_idtx(sz_ctx, hr_ctx as usize))
                 as i32;
         }
-        cf[rc] = C::from_i32(tok);
+        cf[(y << cf_shift) | x] = C::from_i32(tok);
         levels[off] = tok as i8;
     }
 
     let dq_shift = dq_shift - tcq_en as i32;
     for i in bob..(sz + 1) {
         let rc = scan[i as usize] as usize;
-        let tok_val = cf[rc].to_i32();
+        let x = rc >> shift;
+        let y = rc & mask;
+        let cfi = (y << cf_shift) | x;
+        let tok_val = cf[cfi].to_i32();
         if tok_val == 0 {
             continue;
         }
         // AVM get_dqv(dequant, scan[c]): position 0 takes the DC quantizer
         // here too. Only visible when a DC delta-q makes it differ from AC.
         let dq = p.dq_tbl[(rc != 0) as usize];
-        let x = rc >> shift;
-        let y = rc & mask;
         let off = (1 + x) * stride + (1 + y);
         let ctx = get_sign_ctx_idtx(levels, off, stride);
         let sign = msac.decode_bool_adapt(coef.sign_idtx(sz_ctx, ctx as usize));
@@ -1538,25 +1541,31 @@ fn decode_coefs_idtx<C: Coeff, const UPDATE_CDF: bool, M: MsacReader<UPDATE_CDF>
         levels[off] = 1 - 2 * sign as i8;
 
         let mut tok = tok_val;
-        let val: i32;
         if tok >= 6 {
             let hr = decode_hr(msac, hr_avg);
             tok += hr;
             hr_avg = (hr_avg + hr) >> 1;
             tok &= 0xfffff;
-            val = imin(
-                ((((tok as u32).wrapping_mul(dq)) & 0xffffff).wrapping_add(4) >> dq_shift) as i32,
-                cf_max + sign as i32,
-            );
-        } else {
-            val = ((tok as u32).wrapping_mul(dq).wrapping_add(4) >> dq_shift) as i32;
         }
+        let val = dequant_level(tok, dq, dq_shift, cf_max + sign as i32);
         cul_level += tok as u32;
-        cf[rc] = C::from_i32(if sign != 0 { -val } else { val });
+        cf[cfi] = C::from_i32(if sign != 0 { -val } else { val });
     }
 
     *res_ctx = (cul_level.min(63) | dc_sign_level) as u8;
     eob
+}
+
+/// Dequantized magnitude of a coefficient level. AVM masks the product to 24
+/// bits and clamps every level, also the small ones without a high-range
+/// remainder: a large quantizer takes those past the coefficient range too
+/// (dav2d MR 1249).
+#[inline(always)]
+fn dequant_level(level: i32, dq: u32, dq_shift: i32, max: i32) -> i32 {
+    imin(
+        (((level as u32).wrapping_mul(dq) & 0xffffff) + 4 >> dq_shift) as i32,
+        max,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1610,27 +1619,23 @@ fn decode_coefs_dc_tail<C: Coeff, const UPDATE_CDF: bool, M: MsacReader<UPDATE_C
     }
     let max_br = if chroma { 5 } else { 8 };
     let tcq_bit = (tcq_state & 2) >> 1;
-    let dc_val: i32;
+    let level: i32;
     if ph_state >> 18 != 0 && dc_tok > 5 {
         // Parity hiding codes half the DC magnitude, so the high-range
         // extension is decoded with a halved average and doubled result.
         let hr = decode_hr(msac, hr_avg >> 1) << 1;
         dc_tok += hr;
-        dc_val = ((dc_tok as u32).wrapping_mul(dc_dq as u32).wrapping_add(4) >> dq_shift) as i32;
+        dc_tok &= 0xfffff;
+        level = dc_tok;
     } else if dc_tok >= max_br - tcq_en as i32 {
         let hr = decode_hr(msac, hr_avg);
         dc_tok += hr << tcq_en as i32;
         dc_tok &= 0xfffff;
-        let v = (dc_tok << tcq_en as i32) - tcq_bit;
-        dc_val = imin(
-            ((((v as u32).wrapping_mul(dc_dq as u32)) & 0xffffff).wrapping_add(4) >> dq_shift)
-                as i32,
-            cf_max + dc_sign as i32,
-        );
+        level = (dc_tok << tcq_en as i32) - tcq_bit;
     } else {
-        let v = (dc_tok << tcq_en as i32) - tcq_bit;
-        dc_val = (((v as u32).wrapping_mul(dc_dq as u32)).wrapping_add(4) >> dq_shift) as i32;
+        level = (dc_tok << tcq_en as i32) - tcq_bit;
     }
+    let dc_val = dequant_level(level, dc_dq as u32, dq_shift, cf_max + dc_sign as i32);
     cul_level += dc_tok as u32;
     cf[0] = C::from_i32(if dc_sign != 0 { -dc_val } else { dc_val });
 
@@ -1650,7 +1655,8 @@ macro_rules! decode_coefs_impl {
         $txtp:expr,
         $res_ctx:expr,
         $levels_scratch:expr,
-        $nz_scratch:expr
+        $nz_scratch:expr,
+        $branchless_nz:expr
     ) => {{
         let msac = $msac;
         let coef = $coef;
@@ -1752,12 +1758,24 @@ macro_rules! decode_coefs_impl {
         let is_stx = stx_type != 0 && tx_class == 0;
 
         macro_rules! decode_coefs_class {
-            ($tx_cl:expr, $stride:expr, $shift:expr, $shift2:expr, $mask:expr, $hi_to_low:expr, $xy_expr:ident) => {{
+            ($tx_cl:expr, $untransposed:expr, $stride:expr, $shift:expr, $mask:expr, $hi_to_low:expr, $xy_expr:ident) => {{
                 let hi_to_low_tx: i32 = $hi_to_low;
                 let stride: usize = $stride;
                 let shift: usize = $shift;
-                let shift2: usize = $shift2;
                 let mask: usize = $mask;
+                // Index into `cf` of the coefficient at scan position `i`,
+                // raster position `rc` (see `inv_txfm_add_ctx`).
+                macro_rules! cf_idx {
+                    ($i:expr, $rc:expr, $x:expr, $y:expr) => {
+                        if $untransposed {
+                            ($y << (slw + 2)) | $x
+                        } else if is_stx {
+                            $i as usize
+                        } else {
+                            $rc
+                        }
+                    };
+                }
 
                 // Non-zero record: bits 0..13 cf index, bit 13 tcq_bit,
                 // bit 14 low-frequency region, bit 15 adaptive dc-sign,
@@ -1820,7 +1838,7 @@ macro_rules! decode_coefs_impl {
                 } else {
                     x = eob as usize & mask;
                     y = eob as usize >> shift;
-                    rc = (x << shift2) | y;
+                    rc = eob as usize;
                 }
                 if tok == lim && hi_cdf_valid {
                     let hi_idx = if lim == 5 { 7 } else { 0 };
@@ -1839,8 +1857,9 @@ macro_rules! decode_coefs_impl {
                 if tcq_state != 0 {
                     tcq_state = tcq_next_state(tcq_state, tok);
                 }
-                cf[if is_stx { eob as usize } else { rc }] = C::from_i32(tok);
-                nz_scratch[nz_n] = (if is_stx { eob as usize } else { rc }) as u32
+                let cfi = cf_idx!(eob, rc, x, y);
+                cf[cfi] = C::from_i32(tok);
+                nz_scratch[nz_n] = cfi as u32
                     | (((eob < hi_to_low_tx) as u32) << 14)
                     | ((($tx_cl != 0 && y == 0 && !chroma) as u32) << 15)
                     | ((tok as u32) << 16);
@@ -1872,7 +1891,7 @@ macro_rules! decode_coefs_impl {
                             } else {
                                 x = i as usize & mask;
                                 y = i as usize >> shift;
-                                rc = (x << shift2) | y;
+                                rc = i as usize;
                             }
                             let off = if $tx_cl == 0 { rc } else { x * stride + y };
                             let mut hr_ctx = 0u32;
@@ -1926,14 +1945,18 @@ macro_rules! decode_coefs_impl {
                                 tcq_state = tcq_next_state(tcq_state, tok);
                             }
                             levels[off] = pack_level(tok);
-                            cf[if is_stx { i as usize } else { rc }] = C::from_i32(tok);
-                            if tok != 0 {
-                                nz_scratch[nz_n] = (if is_stx { i as usize } else { rc }) as u32
+                            let cfi = cf_idx!(i, rc, x, y);
+                            cf[cfi] = C::from_i32(tok);
+                            // In the adaptive SSE2 loop, write the next free slot
+                            // unconditionally. Zero tokens leave it available for
+                            // reuse and the sign pass only reads the nonzero prefix.
+                            if $branchless_nz || tok != 0 {
+                                nz_scratch[nz_n] = cfi as u32
                                     | (tcq_bit << 13)
                                     | (((i < hi_to_low_tx) as u32) << 14)
                                     | ((($tx_cl != 0 && y == 0 && !chroma) as u32) << 15)
                                     | ((tok as u32) << 16);
-                                nz_n += 1;
+                                nz_n += (tok != 0) as usize;
                             }
                             i -= 1;
                         }
@@ -2078,24 +2101,14 @@ macro_rules! decode_coefs_impl {
                             }
                             _ => ac_dq,
                         };
-                        let ac_val: i32;
                         if hr_term && t == n - 1 {
                             let hr = decode_hr(msac, hr_avg);
                             tok += hr << tcq_en as i32;
                             hr_avg = (hr_avg + hr) >> 1;
                             tok &= 0xfffff;
-                            let v = (tok << tcq_en as i32) - tcq_bit;
-                            ac_val = imin(
-                                ((((v as u32).wrapping_mul(ac_dq)) & 0xffffff)
-                                    .wrapping_add(4)
-                                    >> dq_shift) as i32,
-                                cf_max + sign as i32,
-                            );
-                        } else {
-                            let v = (tok << tcq_en as i32) - tcq_bit;
-                            ac_val = (((v as u32).wrapping_mul(ac_dq)).wrapping_add(4)
-                                >> dq_shift) as i32;
                         }
+                        let v = (tok << tcq_en as i32) - tcq_bit;
+                        let ac_val = dequant_level(v, ac_dq, dq_shift, cf_max + sign as i32);
                         cul_level += tok as u32;
                         cf[rc] = C::from_i32(if sign != 0 { -ac_val } else { ac_val });
                     }
@@ -2112,22 +2125,26 @@ macro_rules! decode_coefs_impl {
                 let mask = (4 << slh) - 1;
                 // `levels` is already fully zeroed at allocation; no re-fill needed.
                 let hi_to_low = if chroma { 1i32 } else { 10 };
-                decode_coefs_class!(0, stride, shift, 0, mask, hi_to_low, xy_2d);
+                if base_txtp & 7 == 1 {
+                    decode_coefs_class!(0, true, stride, shift, mask, hi_to_low, xy_2d);
+                } else {
+                    decode_coefs_class!(0, false, stride, shift, mask, hi_to_low, xy_2d);
+                }
             }
             2 => {
                 let stride = 32usize;
                 let shift = slh + 2;
                 let mask = (4 << slh) - 1;
                 let hi_to_low = (8 << slh) >> chroma as usize;
-                decode_coefs_class!(1, stride, shift, 0, mask, hi_to_low, xy_h);
+                decode_coefs_class!(1, false, stride, shift, mask, hi_to_low, xy_h);
             }
             3 => {
                 let stride = 32usize;
                 let shift = slw + 2;
-                let shift2 = slh + 2;
                 let mask = (4 << slw) - 1;
                 let hi_to_low = (8 << slw) >> chroma as usize;
-                decode_coefs_class!(2, stride, shift, shift2, mask, hi_to_low, xy_v);
+                // Vertical scan order is the untransposed raster order.
+                decode_coefs_class!(2, false, stride, shift, mask, hi_to_low, xy_v);
             }
             _ => unreachable!(),
         }
@@ -2190,7 +2207,8 @@ pub(crate) fn decode_coefs<C: Coeff, const UPDATE_CDF: bool, M: MsacReader<UPDAT
         txtp,
         res_ctx,
         levels_scratch,
-        nz_scratch
+        nz_scratch,
+        false
     )
 }
 
@@ -2219,7 +2237,8 @@ pub(crate) fn decode_coefs_scalar<C: Coeff, const UPDATE_CDF: bool>(
         txtp,
         res_ctx,
         levels_scratch,
-        nz_scratch
+        nz_scratch,
+        false
     )
 }
 
@@ -2249,7 +2268,8 @@ pub(crate) fn decode_coefs_sse2<C: Coeff, const UPDATE_CDF: bool>(
         txtp,
         res_ctx,
         levels_scratch,
-        nz_scratch
+        nz_scratch,
+        UPDATE_CDF
     )
 }
 
@@ -2575,4 +2595,98 @@ mod packed_level_ctx_tests {
             assert_eq!(ref_ph(&t, false, st), get_ph_ctx(&lv, false, st));
         }
     }
+}
+
+#[cfg(all(test, target_arch = "x86_64", feature = "sse"))]
+#[test]
+fn sse2_adaptive_coefficients_match_scalar() {
+    use crate::cdf::CdfContext;
+    use crate::levels::{BlockSize, txsz};
+    use crate::msac::MsacContextScalar;
+    use crate::sse::MsacContextSse;
+
+    fn decode(
+        msac: &mut impl MsacReader<true>,
+        params: &DecodeCoefParams,
+        qcat: usize,
+        cf: &mut [i16],
+    ) -> (i32, u16, u8) {
+        let mut cdf = CdfContext::init_from_defaults(qcat);
+        let mut txtp = 0;
+        let mut ctx = 0;
+        let eob = msac.decode_coefs(
+            &mut cdf.coef,
+            &mut cdf.m,
+            &[0x40; 32],
+            &[0x40; 32],
+            params,
+            cf,
+            &mut txtp,
+            &mut ctx,
+            &mut [0; 1089],
+            &mut [u32::MAX; 1024],
+        );
+        (eob, txtp, ctx)
+    }
+
+    let mut seed = 0x0c0e_ff42u32;
+    let mut input = [0; 4096];
+    let mut saw_sparse_block = false;
+    for block in 0..256 {
+        for b in &mut input {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+        let params = DecodeCoefParams {
+            tx: [txsz::TX_4X4, txsz::RTX_16X8, txsz::TX_16X16, txsz::TX_32X32][block % 4],
+            bs: BlockSize::Bs32x32 as usize,
+            plane: (block % 3) as i32,
+            intra: block & 4 != 0,
+            fsc: false,
+            lossless: false,
+            sdp_active: false,
+            y_mode: 0,
+            uv_mode: 0,
+            seq_fsc: false,
+            seq_ist: [false; 2],
+            seq_cctx: false,
+            chroma_dctonly: true,
+            reduced_txtp_set: 0,
+            tcq_enabled: block & 8 != 0,
+            parity_hiding: block & 16 != 0,
+            layout: PixelLayout::I444,
+            u_has_cf: 0,
+            cbx: 0,
+            cby: 0,
+            luma_fsc_map: &[],
+            dq_tbl: [80, 128],
+            bitdepth: 8,
+            qm: None,
+            ss_hor: false,
+            ss_ver: false,
+        };
+        let qcat = (block >> 5) % 4;
+        let mut scalar = MsacContextScalar::<true>::new(&input);
+        let mut sse = MsacContextSse::<true>::new(&input);
+        let mut expected = [0; 1024];
+        let mut actual = [0; 1024];
+        let result = decode(&mut scalar, &params, qcat, &mut expected);
+        assert_eq!(
+            decode(&mut sse, &params, qcat, &mut actual),
+            result,
+            "block {block}"
+        );
+        assert_eq!(actual, expected, "block {block}");
+        let a = scalar.save();
+        let b = sse.save();
+        assert_eq!(
+            (a.dif, a.rng, a.cnt, a.buf_pos),
+            (b.dif, b.rng, b.cnt, b.buf_pos)
+        );
+        let nz = expected.iter().filter(|&&v| v != 0).count() as i32;
+        saw_sparse_block |= nz > 1 && nz < result.0;
+    }
+    assert!(saw_sparse_block);
 }

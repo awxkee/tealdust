@@ -36,9 +36,14 @@ pub(crate) const INVALID_MV: i32 = 0x200000;
 pub(crate) enum ObuMetaType {
     HdrCll = 1,
     HdrMdcv = 2,
-    Scalability = 3,
-    ItutT35 = 4,
-    Timecode = 5,
+    ItutT35 = 3,
+    Timecode = 4,
+    DecodedFrameHash = 5,
+    BandingHints = 6,
+    IccProfile = 7,
+    ScanType = 8,
+    TemporalPointInfo = 9,
+    UserDataUnregistered = 10,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

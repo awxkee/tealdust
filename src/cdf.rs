@@ -1883,6 +1883,24 @@ impl CdfContext {
         avg(&mut self.coef.data, &src1_coef.data, &src2_coef.data);
         avg(&mut self.mv.data, &src1_mv.data, &src2_mv.data);
         avg(&mut self.dmv.data, &src1_dmv.data, &src2_dmv.data);
+
+        // The slot after each CDF packs the symbol count (low byte) and the
+        // adaptation rate. Only the count is averaged; the primary's rate is
+        // kept (it differs when the contexts come from different qcats).
+        fn avg_count(dst: &mut [u16], s1: &[u16], s2: &[u16], slot: usize) {
+            let count = ((s1[slot] & 0xff) * 7 + (s2[slot] & 0xff) + 4) >> 3;
+            dst[slot] = (s1[slot] & 0xff00) | count;
+        }
+        let mut m = |o, n| avg_count(&mut self.m.data, &src1_m.data, &src2_m.data, o + n);
+        visit_mode_kf_entries(&mut m);
+        visit_mode_nonkf_entries(&mut m);
+        visit_coef_entries(|o, n| {
+            avg_count(&mut self.coef.data, &src1_coef.data, &src2_coef.data, o + n)
+        });
+        visit_mv_entries(|o, n| avg_count(&mut self.mv.data, &src1_mv.data, &src2_mv.data, o + n));
+        visit_mv_entries(|o, n| {
+            avg_count(&mut self.dmv.data, &src1_dmv.data, &src2_dmv.data, o + n)
+        });
     }
 
     /// AVM `decoder_avg_tiles_cdfs`: the frame CDFs are the average of the

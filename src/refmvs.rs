@@ -106,7 +106,13 @@ pub(crate) fn quantize_mv(mv: Mv) -> QMv {
     let (y, x) = (mv.y(), mv.x());
     let absy = y.unsigned_abs();
     let absx = x.unsigned_abs();
-    if imax(absx as i32, absy as i32) >= 2048 {
+    if absx | absy < 32 {
+        // Small vectors are not quantized.
+        return QMv {
+            c: [y as i8, x as i8],
+        };
+    }
+    if absx | absy >= 2048 {
         return QMv::from_packed(INVALID_TRAJ);
     }
     QMv {
@@ -1544,7 +1550,12 @@ pub(crate) fn add_spatial_candidate(
                 } else {
                     (b.reference.ref_at(n)) as usize
                 };
-                if rf.ref_sign[ref0 as usize] == rf.ref_sign[src_ref] {
+                // Both strictly past or both strictly future; refs at the current
+                // POC are neither (AVM add_ref_mv_candidate).
+                if rf.ref_sign[ref0 as usize] == rf.ref_sign[src_ref]
+                    && rf.pocdiff[ref0 as usize] != 0
+                    && rf.pocdiff[src_ref] != 0
+                {
                     let (cand_mv_in, den) = if b.reference.ref_at(0) == TIP_FRAME as i8 {
                         let mut tmv = rp_proj[off_8x8].mv;
                         if tmv.y() == INVALID_MV {
@@ -1878,7 +1889,7 @@ pub(crate) fn refmvs_find(
             if bw4 > 2 {
                 lmt = Some(&rt.ra[rt.ra_off + (bx4 >> 1) as usize]);
             }
-            if bw4 == w4 {
+            if bx4 - xo + aw - 2 < rt.tile_col.end {
                 rmt = Some(&rt.ra[rt.ra_off + (bx4 >> 1) as usize + (aw >> 1) as usize - 1]);
             }
             if bx4 - xo + aw < rt.tile_col.end && bw4 <= 16 {
@@ -2764,6 +2775,20 @@ pub(crate) fn splat_mv_scalar(
     }
 }
 
+/// Scale a dequantized temporal vector by a factor from mfmv_ref2sf.
+/// The product fits in i32 (2048 * 31 * 16384), and the rounded result
+/// is at most 63488 in magnitude, inside the clipping range of scale_mv.
+#[inline]
+fn scale_temporal_mv(mv: Mv, sf: i32) -> Mv {
+    debug_assert!(sf.unsigned_abs() <= 31 * 16384);
+    let scale = |v: i32| {
+        debug_assert!(v.unsigned_abs() <= 2048);
+        let p = v * sf;
+        (p + 8192 + (p >> 31)) >> 14
+    };
+    Mv::from_xy(scale(mv.y()), scale(mv.x()))
+}
+
 fn check_traj_intersect(
     rf: &Frame,
     rp_traj: &mut [&mut [Mv]; 7],
@@ -2828,8 +2853,8 @@ fn check_traj_intersect(
             c: MvXY { y: py, x: px },
         };
 
-        let mut y2 = y1 + apply_sign(py.abs() >> 6, py);
-        let mut x2 = x1 + apply_sign(px.abs() >> 6, px);
+        let mut y2 = y1 + py / 64;
+        let mut x2 = x1 + px / 64;
         if x2 < x_proj_start || x2 >= x_proj_end {
             continue;
         }
@@ -2847,8 +2872,8 @@ fn check_traj_intersect(
         };
     }
 
-    let mut y1 = y + apply_sign(mv_in_y.abs() >> 6, mv_in_y);
-    let mut x1 = x + apply_sign(mv_in_x.abs() >> 6, mv_in_x);
+    let mut y1 = y + mv_in_y / 64;
+    let mut x1 = x + mv_in_x / 64;
     if imin(y1, x1) < 0 || y1 >= rf.ih8 || x1 >= rf.iw8 {
         return;
     }
@@ -2895,8 +2920,8 @@ fn check_traj_intersect(
             c: MvXY { y: py, x: px },
         };
 
-        let mut y3 = y2 + apply_sign(py.abs() >> 6, py);
-        let mut x3 = x2 + apply_sign(px.abs() >> 6, px);
+        let mut y3 = y2 + py / 64;
+        let mut x3 = x2 + px / 64;
         if x3 < x_proj_start || x3 >= x_proj_end {
             continue;
         }
@@ -3213,6 +3238,9 @@ fn load_tmvs_rows(
     let col_start8_shifted = col_start8 >> shift;
     let col_end8_shifted = (col_end8 - 1) >> shift;
 
+    // The first projected mfmv only meets trajectories it stored itself, which
+    // check_traj_intersect never changes.
+    let mut traj_intersect = false;
     for n in 0..rf.n_mfmvs as usize {
         let ref2cur = rf.mfmv_ref2cur[n];
         if ref2cur == INVALID_REF2CUR {
@@ -3232,20 +3260,27 @@ fn load_tmvs_rows(
             continue;
         }
 
+        let check_intersect = traj_intersect;
+        traj_intersect = mv_traj;
         for y in (row_start8..row_end8).step_by(tmvp_sample_step as usize) {
-            for x in (col_start8i..col_end8i).step_by(tmvp_sample_step as usize) {
-                let pos = (y as usize & (sbsz8 as usize - 1)) * stride as usize + x as usize;
-                let r_idx = row_start8 as usize * stride as usize + pos;
-                let b_ref = rf.rp_ref[mfmv_ref][r_idx].reference.ref_at(ref_sign);
+            let row = (y as usize & (sbsz8 as usize - 1)) * stride as usize;
+            let src = row_start8 as usize * stride as usize + row;
+            // Borrow the row so the reference and vector lanes can be
+            // selected directly from the source block.
+            let blocks = &rf.rp_ref[mfmv_ref][src + col_start8i as usize..src + col_end8i as usize];
+            for (dx, block) in blocks.iter().enumerate().step_by(tmvp_sample_step as usize) {
+                let x = col_start8i + dx as i32;
+                let pos = row + x as usize;
+                let b_ref = block.reference.r[ref_sign];
                 if b_ref == -1 {
                     continue;
                 }
                 let ref2idx = rf.mfmv_ref2idx[n][b_ref as usize];
-                let b_mv = dequantize_mv(rf.rp_ref[mfmv_ref][r_idx].mv.mv_at(ref_sign));
+                let b_mv = dequantize_mv(block.mv.mv[ref_sign]);
                 if b_mv.y() == INVALID_MV {
                     continue;
                 }
-                if mv_traj && ref2idx != -1 {
+                if check_intersect && ref2idx != -1 {
                     check_traj_intersect(
                         rf,
                         traj,
@@ -3267,29 +3302,24 @@ fn load_tmvs_rows(
                 {
                     continue;
                 }
-                let mv1 = scale_mv(b_mv, -rf.mfmv_ref2sf[n][b_ref as usize][0]);
+                let mv1 = scale_temporal_mv(b_mv, -rf.mfmv_ref2sf[n][b_ref as usize][0]);
                 let (mv1_y, mv1_x) = (mv1.y(), mv1.x());
-                let mut y1 = y - apply_sign(mv1_y.abs() >> 6, mv1_y);
+                let mut y1 = y - mv1_y / 64;
                 if y1 < 0 || y1 >= rf.ih8 {
                     continue;
                 }
                 y1 &= mask;
-                let mut x1 = x - apply_sign(mv1_x.abs() >> 6, mv1_x);
+                let mut x1 = x - mv1_x / 64;
                 if x1 < col_start8 || x1 >= col_end8 {
                     continue;
                 }
                 x1 &= mask;
-                let y_proj_start = y1 & !(mfmv_sbsz8 - 1);
-                let y_proj_end = imin(y_proj_start + mfmv_sbsz8, row_end8);
-                if y < y_proj_start || y >= y_proj_end {
-                    continue;
-                }
-                // Bound the source and reverse trajectory endpoint around the
-                // projected position's processing block.
+                // The source is already in the frame and inside this row.
+                // Only its distance from the projected group remains to check.
                 let x_sb_align = x1 & !(mfmv_sbsz8 - 1);
-                let x_proj_start = imax(x_sb_align - mfmv_edge, 0);
-                let x_proj_end = imin(x_sb_align + mfmv_sbsz8 + mfmv_edge, rf.iw8);
-                if x < x_proj_start || x >= x_proj_end {
+                if (y ^ y1) >= mfmv_sbsz8
+                    || (x - x_sb_align + mfmv_edge) as u32 >= (mfmv_sbsz8 + 2 * mfmv_edge) as u32
+                {
                     continue;
                 }
 
@@ -3317,19 +3347,23 @@ fn load_tmvs_rows(
                     // Inner: project the reverse trajectory for the matched ref2idx.
                     if ref2idx >= 0 {
                         let ref2idx_u = ref2idx as usize;
-                        let mv2 = scale_mv(b_mv, rf.mfmv_ref2sf[n][b_ref as usize][1]);
+                        let mv2 = scale_temporal_mv(b_mv, rf.mfmv_ref2sf[n][b_ref as usize][1]);
                         let (mv2_y, mv2_x) = (mv2.y(), mv2.x());
                         traj[ref2idx_u][toff + pos1].c.y = iclip(mv2_y, -2047, 2047);
                         traj[ref2idx_u][toff + pos1].c.x = iclip(mv2_x, -2047, 2047);
                         let (b_mv_y, b_mv_x) = (b_mv.y(), b_mv.x());
+                        let y_proj_start = y1 & !(mfmv_sbsz8 - 1);
+                        let y_proj_end = imin(y_proj_start + mfmv_sbsz8, row_end8);
+                        let x_proj_start = imax(x_sb_align - mfmv_edge, 0);
+                        let x_proj_end = imin(x_sb_align + mfmv_sbsz8 + mfmv_edge, rf.iw8);
                         let mut ok = true;
-                        let mut y2 = y + apply_sign(b_mv_y.abs() >> 6, b_mv_y);
+                        let mut y2 = y + b_mv_y / 64;
                         if y2 < y_proj_start || y2 >= y_proj_end {
                             ok = false;
                         }
                         if ok {
                             y2 &= mask;
-                            let mut x2 = x + apply_sign(b_mv_x.abs() >> 6, b_mv_x);
+                            let mut x2 = x + b_mv_x / 64;
                             if x2 < x_proj_start || x2 >= x_proj_end {
                                 ok = false;
                             }
@@ -3443,6 +3477,7 @@ pub(crate) fn init_frame(
     ref_poc: &[u8; 7],
     ref_ref_poc: &[[u8; 7]; 7],
     refcnt: &[u8; 7],
+    inter_mask: u8,
     rp_ref: &[Option<Vec<TemporalBlock>>; 7],
     have_threading: bool,
     have_frame_threading: bool,
@@ -3554,17 +3589,25 @@ pub(crate) fn init_frame(
                 }
                 m += 1;
             }
-            refref2curref_idx[i][n] = if m == n_refs { -1 } else { m as i8 };
+            // only inter frames' references order the projections
+            refref2curref_idx[i][n] = if m == n_refs || inter_mask & (1 << i) == 0 {
+                -1
+            } else {
+                m as i8
+            };
         }
     }
 
     let mut flipmask: u64 = 0;
     for i in 0..n_refs {
         for n in 0..n_refs {
-            let flip = if rf.ref_sign[i] == rf.ref_sign[n] {
+            // AVM check_frame_mv_slot: a ref at the current POC is neither past
+            // nor future.
+            let (di, dn) = (rf.pocdiff[i], rf.pocdiff[n]);
+            let flip = if di != 0 && dn != 0 && (di > 0) == (dn > 0) {
                 (get_poc_diff(nbits, ref_poc[i] as i32, ref_poc[n] as i32) < 0) as u64
             } else {
-                rf.ref_sign[n] as u64
+                (di < 0 && dn > 0) as u64
             };
             flipmask |= flip << (i * 8 + n);
         }
@@ -3633,16 +3676,16 @@ pub(crate) fn init_frame(
         if topo_cnt > 1 {
             let mut ref_done = [[0u8; 2]; 7];
             for n in 0..n_refs {
-                if rp_ref[n].is_none() {
+                // Refs further away than AVM's MAX_FRAME_DISTANCE aren't
+                // projected and don't count towards the limits.
+                let dist = get_poc_diff(nbits, ref_poc[n] as i32, poc);
+                if rp_ref[n].is_none() || dist.abs() > 31 {
                     ref_done[n][0] = 1;
                     ref_done[n][1] = 1;
                 }
             }
 
-            if seq_hdr.tip
-                && (rf.ref_sign[rf.tip.reference.ref_at(0) as usize] != 0
-                    || rf.ref_sign[rf.tip.reference.ref_at(1) as usize] != 0)
-            {
+            if seq_hdr.tip && (frm_hdr.has_bothside_refs != 0 || first_fut >= 2) {
                 let tip_ref = rf.tip.reference.refs();
                 let o = (rev_topo_order[tip_ref[0] as usize] > rev_topo_order[tip_ref[1] as usize])
                     as usize;
@@ -3653,7 +3696,9 @@ pub(crate) fn init_frame(
                 ) < 0) as u8;
                 // Refs without a usable motion field (intra frames, other
                 // sizes) are not projected (dav2d 9b5d2f6ef6).
-                if !rf.rp_ref[tip_ref[1 - o] as usize].is_empty() {
+                if !rf.rp_ref[tip_ref[1 - o] as usize].is_empty()
+                    && ref_done[tip_ref[1 - o] as usize][dir as usize] == 0
+                {
                     let n_mfmvs = rf.n_mfmvs as usize;
                     rf.mfmv[n_mfmvs] = MfmvRef {
                         reference: tip_ref[1 - o] as u8,
@@ -3697,7 +3742,8 @@ pub(crate) fn init_frame(
                     };
                     let acr1 = acr(ref1 as usize, false);
                     let acr2 = acr(ref2 as usize, true);
-                    ord = (acr1 < acr2) as i32;
+                    // the future ref goes first only if it is closer
+                    ord = (acr1 <= acr2) as i32;
                 }
                 if ord != 0 && ref_done[ref1 as usize][1] == 0 {
                     debug_assert!(ref1 >= 0);
@@ -3768,9 +3814,8 @@ pub(crate) fn init_frame(
                 }
             }
 
-            let mut n_idx = topo_cnt as usize;
-            while n_idx > 0 {
-                n_idx -= 1;
+            // The root of the order (index 0) isn't projected.
+            for n_idx in (1..topo_cnt as usize).rev() {
                 let r = topo_order[n_idx] as usize;
                 // a same-POC ref is on side 0
                 let dir = (rf.pocdiff[r] > 0) as usize;
@@ -4197,6 +4242,73 @@ pub(crate) fn splat_comp_warpmv(
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn temporal_projection_pairs_each_vector_with_its_reference() {
+        let mut rf = Frame {
+            iw8: 8,
+            ih8: 8,
+            sbsz: 16,
+            mfmv_sbsz8: 8,
+            mfmv_edge: 4,
+            mfmv_k_shift: 3,
+            n_mfmvs: 1,
+            rp_stride: 8,
+            have_frame_threading: true,
+            rp_proj: vec![SnglMvBlock::default(); 64],
+            ..Frame::default()
+        };
+        rf.rp_ref[0] = vec![
+            TemporalBlock {
+                reference: RefPair::from_refs(-1, -1),
+                ..TemporalBlock::default()
+            };
+            64
+        ];
+        rf.rp_ref[0][3 * 8 + 3] = TemporalBlock {
+            reference: RefPair::from_refs(0, 1),
+            mv: TemporalBlockMv::from_mvs(
+                quantize_mv(Mv::from_xy(0, 64)),
+                quantize_mv(Mv::from_xy(64, -128)),
+            ),
+        };
+        rf.mfmv_ref2ref[0][0] = 1;
+        rf.mfmv_ref2ref[0][1] = -2;
+        rf.mfmv_ref2sf[0][0][0] = 1 << 14;
+        rf.mfmv_ref2sf[0][1][0] = -(1 << 14);
+
+        for (dir, pos, reference, dy, dx) in [(0, 3 * 8 + 4, 1, 0, 64), (1, 2 * 8 + 5, 2, -64, 128)]
+        {
+            rf.mfmv[0].dir = dir;
+            load_tmvs(&mut rf, 0, 0, 8, 0, 8, false, 0, false, 1, 2);
+            let b = rf.rp_proj[pos];
+            assert_eq!((b.reference, b.mv.y(), b.mv.x()), (reference, dy, dx));
+            assert_eq!(
+                rf.rp_proj.iter().filter(|b| b.mv.y() != INVALID_MV).count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_scale_matches_wide_projection() {
+        // Every valid dequantized component and temporal scale factor,
+        // including both signs of halfway cases.
+        for q in -127..=127 {
+            let v = dequantize_mv_comp(q);
+            let mv = Mv::from_xy(v, -v);
+            for distance in -31..=31 {
+                for reciprocal in DIV_MULT {
+                    let sf = distance * i32::from(reciprocal);
+                    assert_eq!(
+                        scale_temporal_mv(mv, sf).bits(),
+                        scale_mv(mv, sf).bits(),
+                        "q={q}, sf={sf}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn motion_field_checks_source_against_projected_group() {

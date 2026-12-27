@@ -894,17 +894,6 @@ fn avx2_identity_scale(n: usize) -> i32 {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn avx2_identity_i16x4_coeff_to_i32<const IS_RECT2: bool>(
-    coeff: &[i16],
-    off: usize,
-    scale: __m128i,
-) -> __m128i {
-    let v = avx2_load4_i16_coeff_packed_const::<IS_RECT2>(coeff, off);
-    _mm_mullo_epi32(_mm_cvtepi16_epi32(v), scale)
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
 fn avx2_identity_i16x4_scratch_to_i32(scratch: &[i16], off: usize, scale: __m128i) -> __m128i {
     let v = avx2_load4_i16_scratch(scratch, off);
     _mm_mullo_epi32(_mm_cvtepi16_epi32(v), scale)
@@ -6038,9 +6027,7 @@ fn tx_dequant_dense_avx2_i16_fused_8bpc_impl_const<
         let mut y = 0usize;
 
         if first_kind == crate::itx_2d::TX_KIND_IDENTITY {
-            y = fused_identity_pass::<W, H, IS_RECT2>(
-                coeff, nrows, rnd, sh, minv, maxv, scratch, y,
-            );
+            y = fused_identity_pass::<W, IS_RECT2>(coeff, nrows, shift0, scratch);
         }
 
         if first_kind == crate::itx_2d::TX_KIND_DCT && W == 16 {
@@ -6178,9 +6165,7 @@ fn tx_dequant_dense_avx2_i16_fused_8bpc_hot_impl_const<
         let mut y = 0usize;
 
         if FIRST_KIND == crate::itx_2d::TX_KIND_IDENTITY {
-            y = fused_identity_pass::<W, H, IS_RECT2>(
-                coeff, nrows, rnd, sh, minv, maxv, scratch, y,
-            );
+            y = fused_identity_pass::<W, IS_RECT2>(coeff, nrows, shift0, scratch);
         }
 
         #[allow(clippy::if_same_then_else)]
@@ -6299,31 +6284,32 @@ fn tx_dequant_dense_avx2_i16_fused_8bpc_hot_impl_const<
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn fused_identity_pass<const W: usize, const H: usize, const IS_RECT2: bool>(
-    coeff: &mut [i16],
+fn fused_identity_pass<const W: usize, const IS_RECT2: bool>(
+    coeff: &[i16],
     nrows: usize,
-    rnd: __m128i,
-    sh: __m128i,
-    minv: __m128i,
-    maxv: __m128i,
+    shift0: i32,
     scratch: &mut [i16],
-    y: usize,
 ) -> usize {
-    let scale = _mm_set1_epi32(avx2_identity_scale(W));
-    let mut y = y;
-    while y + 4 <= nrows {
-        let mut m = 0usize;
-        while m < W {
-            let a0 = avx2_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 0) * H, scale);
-            let a1 = avx2_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 1) * H, scale);
-            let a2 = avx2_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 2) * H, scale);
-            let a3 = avx2_identity_i16x4_coeff_to_i32::<IS_RECT2>(coeff, y + (m + 3) * H, scale);
-            avx2_store4x4_i16_clip::<W>(scratch, y * W + m, a0, a1, a2, a3, rnd, sh, minv, maxv);
-            m += 4;
-        }
-        y += 4;
+    // Coefficients are in raster order here, like the scratch rows, and `nrows`
+    // is a multiple of 4, so there are at least 16 of them.
+    let scale = _mm256_set1_epi32(avx2_identity_scale(W));
+    let rnd = _mm256_set1_epi32((1 << shift0) >> 1);
+    let sh = _mm_cvtsi32_si128(shift0);
+    let n = nrows * W;
+    for (src, dst) in coeff[..n]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(scratch[..n].as_chunks_mut::<8>().0.iter_mut())
+    {
+        let v = _mm256_cvtepi16_epi32(avx2_load8_i16_coeff_packed_const::<IS_RECT2>(src, 0));
+        let v = _mm256_sra_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v, scale), rnd), sh);
+        // The 8-bit row clip range is i16, so the saturating pack does the clip.
+        // Stores are as wide as the second pass's loads, so they forward.
+        let v = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), v) };
     }
-    y
+    nrows
 }
 
 #[inline(never)]
@@ -6341,12 +6327,12 @@ fn fused_identity_second_pass<const W: usize, const H: usize>(
     mut x: usize,
 ) -> usize {
     let scale = _mm_set1_epi32(avx2_identity_scale(H));
+    let scale8 = _mm256_set1_epi32(avx2_identity_scale(H));
     while x + 8 <= W {
         let mut m = 0usize;
         while m < H {
-            let lo = avx2_identity_i16x4_scratch_to_i32(scratch, x + m * W, scale);
-            let hi = avx2_identity_i16x4_scratch_to_i32(scratch, x + 4 + m * W, scale);
-            let v = _mm256_set_m128i(hi, lo);
+            let v = avx2_load8_i16_coeff_packed_const::<false>(scratch, x + m * W);
+            let v = _mm256_mullo_epi32(_mm256_cvtepi16_epi32(v), scale8);
             avx2_writeback8_i32_u8::<W, H>(
                 dst, dst_off, dst_stride, out_w, out_h, x, m, v, rnd1_8, sh1,
             );
@@ -6464,21 +6450,32 @@ fn tx_dequant_dense_avx2_i16_fused_4x4_const<const IS_RECT2: bool>(
             )
         }};
     }
-    let r0 = clip!(row_pass!(0));
-    let r1 = clip!(row_pass!(1));
-    let r2 = clip!(row_pass!(2));
-    let r3 = clip!(row_pass!(3));
+    let (s0, s1, s2, s3) = if first_kind == crate::itx_2d::TX_KIND_IDENTITY {
+        // Raster-order coefficients: already rows.
+        let scale = _mm_set1_epi32(avx2_identity_scale(4));
+        macro_rules! row {
+            ($c:expr) => {{ _mm_packs_epi32(clip!(_mm_mullo_epi32(_mm_cvtepi16_epi32($c), scale)), z) }};
+        }
+        (row!(c0), row!(c1), row!(c2), row!(c3))
+    } else {
+        let r0 = clip!(row_pass!(0));
+        let r1 = clip!(row_pass!(1));
+        let r2 = clip!(row_pass!(2));
+        let r3 = clip!(row_pass!(3));
 
-    // Transpose exactly like avx2_store4x4_i16_clip::<4>, but keep the
-    // four packed rows in registers for the column pass.
-    let t0 = _mm_unpacklo_epi32(r0, r1);
-    let t1 = _mm_unpackhi_epi32(r0, r1);
-    let t2 = _mm_unpacklo_epi32(r2, r3);
-    let t3 = _mm_unpackhi_epi32(r2, r3);
-    let s0 = _mm_packs_epi32(_mm_unpacklo_epi64(t0, t2), z);
-    let s1 = _mm_packs_epi32(_mm_unpackhi_epi64(t0, t2), z);
-    let s2 = _mm_packs_epi32(_mm_unpacklo_epi64(t1, t3), z);
-    let s3 = _mm_packs_epi32(_mm_unpackhi_epi64(t1, t3), z);
+        // Transpose exactly like avx2_store4x4_i16_clip::<4>, but keep the
+        // four packed rows in registers for the column pass.
+        let t0 = _mm_unpacklo_epi32(r0, r1);
+        let t1 = _mm_unpackhi_epi32(r0, r1);
+        let t2 = _mm_unpacklo_epi32(r2, r3);
+        let t3 = _mm_unpackhi_epi32(r2, r3);
+        (
+            _mm_packs_epi32(_mm_unpacklo_epi64(t0, t2), z),
+            _mm_packs_epi32(_mm_unpackhi_epi64(t0, t2), z),
+            _mm_packs_epi32(_mm_unpacklo_epi64(t1, t3), z),
+            _mm_packs_epi32(_mm_unpackhi_epi64(t1, t3), z),
+        )
+    };
 
     let s01 = _mm_unpacklo_epi16(s0, s1);
     let s23 = _mm_unpacklo_epi16(s2, s3);

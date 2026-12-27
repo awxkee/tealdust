@@ -21,6 +21,21 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
+type PanicPayload = Box<dyn std::any::Any + Send>;
+
+/// [`catch_unwind`] for callers that discard or reset everything `f` could have
+/// left half-updated.
+pub(crate) fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, PanicPayload> {
+    catch_unwind(AssertUnwindSafe(f))
+}
+
+/// Drops a caught panic's payload. A custom payload can itself panic on drop.
+pub(crate) fn drop_panic_payload(payload: PanicPayload) {
+    if let Err(payload) = catch_panic(|| drop(payload)) {
+        std::mem::forget(payload);
+    }
+}
+
 /// A type-erased, lifetime-erased pointer to the caller's job. The pointer is
 /// only ever dereferenced by a worker while the dispatching `run` call is blocked
 /// on that worker's completion, so the referent (which lives on the caller's
@@ -63,14 +78,11 @@ impl Worker {
                 // SAFETY: the dispatcher waits for our completion below, so
                 // `job` remains valid throughout this call.
                 let job: &(dyn Fn() + Sync) = unsafe { &*job };
-                let ok = match catch_unwind(AssertUnwindSafe(job)) {
+                let ok = match catch_panic(job) {
                     Ok(()) => true,
                     Err(payload) => {
-                        // A custom panic payload can panic on drop. Signal the
-                        // failed job even in that case and keep the worker alive.
-                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                            std::mem::forget(payload);
-                        }
+                        // Signal the failed job and keep the worker alive.
+                        drop_panic_payload(payload);
                         false
                     }
                 };

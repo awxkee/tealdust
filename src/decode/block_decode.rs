@@ -32,7 +32,7 @@ use super::*;
 use crate::internal::Pass;
 use crate::intops::{iclip, imax, imin};
 use crate::levels::{
-    Av2Block, BlockSize, CFL_PRED, CompInterPredMode, InterPredMode, MotionMode, Mv, MvXY,
+    Av2Block, BlockPartition, BlockSize, CFL_PRED, CompInterPredMode, InterPredMode, MotionMode, Mv, MvXY,
     N_BS_SIZES, RefPair, TIP_FRAME,
 };
 use crate::msac::MsacReader;
@@ -512,6 +512,172 @@ fn write_intra_block_context(
         ctx_fill(&mut a.uvmode, cbx4, cbw4, uv_mode);
         ctx_fill(&mut l.uvmode, cby4, cbh4, uv_mode);
     }
+}
+
+/// Whether an IntraBC block vector only points at samples that are already
+/// decoded and still available (AVM `av2_is_dv_valid` and
+/// `av2_is_dv_in_local_range`); anything else is a bitstream error. With morph
+/// prediction the vector offset by (-1, -1) pixels has to be valid as well.
+/// `luma` and `chroma` are `(x4, y4, size)`.
+fn intrabc_mv_valid(
+    fi: &SbFrameInfo,
+    is_coded: &[u64; 64],
+    root_bp: BlockPartition,
+    mv: MvXY,
+    morph: bool,
+    luma: (i32, i32, BlockSize),
+    chroma: Option<(i32, i32, BlockSize)>,
+) -> bool {
+    let intra_only = !fi.is_inter_or_switch;
+    let px = |(x4, y4, bs): (i32, i32, BlockSize)| {
+        let d = &BLOCK_DIMENSIONS[bs as u8 as usize];
+        (x4 * 4, y4 * 4, d[0] as i32 * 4, d[1] as i32 * 4)
+    };
+    let (x, y, bw, bh) = px(luma);
+    let m = morph as i32;
+    let (dx, dy) = (mv.x as i32 >> 3, mv.y as i32 >> 3);
+    // Interpolation borders are only on the right and bottom side.
+    let (rb, bb) = ((mv.x & 7 != 0) as i32, (mv.y & 7 != 0) as i32);
+    let (tx0, tx1) = (fi.tile_col_start * 4, fi.tile_col_end * 4);
+    let (ty0, ty1) = (fi.tile_row_start * 4, fi.tile_row_end * 4);
+
+    let (src_x1, src_y1) = (x + dx + bw + rb, y + dy + bh + bb);
+    if x + dx - m < tx0 || src_x1 > tx1 || y + dy - m < ty0 || src_y1 > ty1 {
+        return false;
+    }
+    // Blocks with chroma use the chroma block, which is larger for sub-8x8
+    // luma, for the local range.
+    let chroma = chroma.filter(|_| fi.has_chroma_layout && (!fi.sdp || !intra_only));
+    let vb = px(chroma.unwrap_or(luma));
+    if vb.0 + dx - m < tx0 || vb.1 + dy - m < ty0 {
+        return false;
+    }
+
+    let sb_log2 = 6 + fi.sb128;
+    if fi.allow_local_intrabc
+        && (bw <= 64 || bh <= 64)
+        && intrabc_in_local_range(is_coded, root_bp, sb_log2, vb, (dx - m, dy - m), (
+            dx + rb,
+            dy + bb,
+        ))
+    {
+        return true;
+    }
+
+    // Global: an already coded superblock, 256 pixels behind and within the
+    // wavefront.
+    if !intra_only || !fi.allow_global_intrabc {
+        return false;
+    }
+    let (sb_row, sb64_col) = (y >> sb_log2, x >> 6);
+    let (src_sb_row, src_sb64_col) = ((src_y1 - 1) >> sb_log2, (src_x1 - 1) >> 6);
+    // One 64x64 less for the bottom-left 64x64 of a horizontally or quad split
+    // 128x128 superblock.
+    let delay = 4
+        - (sb_log2 == 7
+            && matches!(root_bp, BlockPartition::H | BlockPartition::Split)
+            && sb64_col & 1 == 0
+            && (y >> 6) & 1 != 0) as i32;
+    let sb64_per_row = ((fi.tile_col_end - fi.tile_col_start - 1) >> 4) + 1;
+    let gradient = 5 + (sb_log2 > 6) as i32 + 2 * (sb_log2 > 7) as i32;
+    src_sb_row * sb64_per_row + src_sb64_col < sb_row * sb64_per_row + sb64_col - delay
+        && src_sb_row <= sb_row
+        && src_sb64_col < sb64_col - delay + gradient * (sb_row - src_sb_row)
+}
+
+/// AVM `av2_is_dv_in_local_range`: the source lies in the current superblock or
+/// in the part of the superblocks to its left that is still in the 4x64x64
+/// reference buffer. `tl` / `br` are the displacements of the top-left and
+/// bottom-right source corners, including borders.
+fn intrabc_in_local_range(
+    is_coded: &[u64; 64],
+    root_bp: BlockPartition,
+    sb_log2: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
+    tl: (i32, i32),
+    br: (i32, i32),
+) -> bool {
+    let coded = |px: i32, py: i32| {
+        (is_coded[((py >> 2) & 63) as usize] >> ((px >> 2) & 63) as u32) & 1 != 0
+    };
+    let (x0, y0) = (x + tl.0, y + tl.1);
+    let (x1, y1) = (x + w - 1 + br.0, y + h - 1 + br.1);
+    let (sbx, sby) = (x >> sb_log2, y >> sb_log2);
+    let num_left_sb = (4 * 64 * 64 + (1 << (2 * sb_log2)) - 1) >> (2 * sb_log2);
+    if (x1 >= x && y1 >= y)
+        || y0 >> sb_log2 != sby
+        || y1 >> sb_log2 != sby
+        || x1 >> sb_log2 > sbx
+        || (x0 >> sb_log2) < sbx - num_left_sb
+    {
+        return false;
+    }
+
+    // Whether the source corners are in the same reference buffer area as the
+    // block. If the top-left one isn't, its area is being overwritten by the
+    // current superblock and the co-located position has to be checked; `None`
+    // needs no check.
+    let tl_same: Option<bool>;
+    let br_same: bool;
+    let (mut ox, mut oy) = (0, 0);
+    if sb_log2 <= 7 {
+        let off = sbx - (x0 >> sb_log2);
+        br_same = x1 >> sb_log2 == sbx;
+        tl_same = if off == num_left_sb {
+            ox = off << sb_log2;
+            Some(false)
+        } else if off != 0 {
+            None
+        } else {
+            Some(true)
+        };
+    } else {
+        // 128x128 quadrants of a 256x256 superblock; the buffer also holds one
+        // quadrant (P) of the superblock to the left:
+        // |R|Q0|Q1|
+        // |P|Q2|Q3|
+        let (l, r) = ((x >> 7) - (x0 >> 7), (x >> 7) - (x1 >> 7));
+        let (t, b) = ((y >> 7) - (y0 >> 7), (y >> 7) - (y1 >> 7));
+        let root_v = root_bp == BlockPartition::V;
+        let root_hq = matches!(root_bp, BlockPartition::H | BlockPartition::Split);
+        ox = l * 128;
+        oy = t * 128;
+        let off = (l, r, t, b);
+        (tl_same, br_same) = if off == (0, 0, 0, 0) {
+            (Some(true), true)
+        } else {
+            let right = (x >> 7) & 1 != 0;
+            let bottom = (y >> 7) & 1 != 0;
+            let from_left = right && root_hq && l == 1 && t == 0 && b == 0;
+            let from_above = bottom && root_v && l == 0 && r == 0 && t == 1;
+            if from_left {
+                (Some(false), r == 0)
+            } else if from_above {
+                (Some(false), b == 0)
+            } else if match (right, bottom) {
+                (false, false) => off == (1, 1, -1, -1),
+                (false, true) => root_hq && off == (-1, -1, 1, 1),
+                (true, false) => root_v && off == (1, 1, -1, -1),
+                (true, true) => false,
+            } {
+                (Some(false), false)
+            } else {
+                return false;
+            }
+        };
+    }
+
+    match tl_same {
+        Some(true) if !coded(x0, y0) => return false,
+        Some(false) => {
+            let (cx0, cx1, cy0, cy1) = (x0 + ox, x1 + ox, y0 + oy, y1 + oy);
+            if coded(cx0, cy0) || (cx0 < x + w && cx1 >= x && cy0 < y + h && cy1 >= y) {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    !br_same || coded(x1, y1)
 }
 
 #[inline(never)]
@@ -1933,6 +2099,11 @@ where
 
     // skip_txfm
     if fi.seg_skip_mask & (1 << b.seg_id) != 0 {
+        // The skip feature isn't allowed for intra prediction (AVM: corrupt
+        // frame).
+        if b.is_intra != 0 && !intrabc {
+            return Err(());
+        }
         b.skip_txfm = 1;
     } else if b.is_intra != 0 && !intrabc {
         if has_luma {
@@ -2033,7 +2204,8 @@ where
         }
     }
 
-    if fi.cdef_enabled && (!skip_txfm || fi.cdef_on_skiptx) {
+    // CDEF indices are only coded in the luma tree.
+    if has_luma && fi.cdef_enabled && (!skip_txfm || fi.cdef_on_skiptx) {
         let idx = (((bx & 0x30) >> 4) + ((by & 0x30) >> 2)) as usize;
         if recon.lf_mask[recon.lf_idx].cdef_idx[idx] == -1 {
             let v;
@@ -3942,6 +4114,19 @@ where
     resolve_refmv_state_after_parse(
         recon, fi, &mut b, bs, bx, by, bw4, bh4, have_top, have_left, has_luma, intrabc,
     );
+    if intrabc
+        && !intrabc_mv_valid(
+            fi,
+            &recon.scratch.is_coded[0],
+            recon.scratch.ibc_root_bp,
+            b.intra_data().intrabc_mv.xy(),
+            b.intra_data().morph_pred != 0,
+            (bx, by, bs),
+            has_chroma.then_some((cbx, cby, cbs)),
+        )
+    {
+        return Err(());
+    }
 
     if entropy_only && b.is_intra == 0 {
         push_block_record(

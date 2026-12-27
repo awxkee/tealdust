@@ -2352,6 +2352,9 @@ where
         dir_ptr,
     )?;
 
+    if bs == ctx.fi.root_bs && lbs != BlockSize::Invalid {
+        recon.scratch.ibc_root_bp = bp;
+    }
     if bs == cbs {
         *ctx.cbx = *ctx.bx;
         *ctx.cby = *ctx.by;
@@ -2362,7 +2365,10 @@ where
     }
 
     let lim = &PARTITION_LIM[bp as u8 as usize];
-    let mut child_dir = ((bw4 <= lim[0] as i32 || bh4 <= lim[1] as i32) as i32) << 24;
+    // The extended SDP restriction accumulates down the partition tree (AVM
+    // extended_sdp_allowed_flag).
+    let mut child_dir =
+        (*dir_ptr & (1 << 24)) | ((bw4 <= lim[0] as i32 || bh4 <= lim[1] as i32) as i32) << 24;
 
     match bp {
         BlockPartition::None => {
@@ -2775,5 +2781,18 @@ where
     }
 
     ctx.mono_parent = mono_saved;
+
+    // The IntraBC vector check probes `is_coded`, where AVM also marks the part
+    // of a block outside the frame.
+    if lbs != BlockSize::Invalid
+        && ctx.fi.allow_intrabc
+        && (*ctx.bx + bw4 > ctx.fi.bw || *ctx.by + bh4 > ctx.fi.bh)
+    {
+        let bits = (u64::MAX >> (64 - bw4)) << (*ctx.bx & 63);
+        let y0 = (*ctx.by & 63) as usize;
+        for row in &mut recon.scratch.is_coded[0][y0..(y0 + bh4 as usize).min(64)] {
+            *row |= bits;
+        }
+    }
     Ok(())
 }

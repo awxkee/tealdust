@@ -219,7 +219,8 @@ pub(crate) fn hr_bypass_kernel(dif: u64, rng: u32, cnt: u32, cmax: u32, m: u32) 
     let c2 = q21 + (q21 < 21) as u32;
     let len = q21 + m + 1;
     let total = cmax + c2 + len;
-    if total > cnt {
+    // The longest codes (corrupt data only) also exceed the 48-bit window.
+    if total > cnt || c2 + len > 48 {
         return HrDecode::Fallback;
     }
     let x2 = (r << (48 - q21)) - d_rem2;
@@ -1144,6 +1145,23 @@ mod hr_kernel_tests {
             bools_ref(&mut dif, rng, m)
         };
         ((rem + (q << m)) as i32, dif)
+    }
+
+    /// The longest escape code doesn't fit the 48-bit window (it used to divide
+    /// by zero); it has to go to the sequential decoder.
+    #[test]
+    fn hr_bypass_longest_code_falls_back() {
+        let rng = 0x8000u32;
+        let dif = ((rng as u64) << 48) - 1;
+        for dif in [dif, 0] {
+            for m in 1..=6 {
+                let _ = hr_bypass_kernel(dif, rng, 64, 6, m);
+            }
+        }
+        let longest = [dif, 0]
+            .into_iter()
+            .any(|d| matches!(hr_bypass_kernel(d, rng, 64, 6, 6), HrDecode::Fallback));
+        assert!(longest);
     }
 
     #[test]

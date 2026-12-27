@@ -169,22 +169,15 @@ impl<'a> GetBits<'a> {
     }
 
     pub(crate) fn get_golomb(&mut self, k: u32) -> u32 {
-        debug_assert!(k < 32);
-        if k >= 32 {
-            self.error = true;
-            return 0;
-        }
-        let mut bits: u32 = 0;
-        while bits < 32 - k {
+        // rg(k): a unary prefix of up to 31 ones, then k remainder bits
+        // (dav2d e43e6f11, AVM avm_rb_read_rice_golomb).
+        debug_assert!(k > 0 && k <= 26);
+        for q in 0..32u32 {
             if self.get_bit() == 0 {
-                break;
+                return (q << k) | self.get_bits(k as i32);
             }
-            bits += 1;
         }
-        if bits + k == 32 {
-            return u32::MAX;
-        }
-        (bits << k) | self.get_bits(k as i32)
+        u32::MAX
     }
 
     pub(crate) fn get_uniform(&mut self, max: u32) -> u32 {
@@ -319,6 +312,22 @@ impl<'a> GetBits<'a> {
     #[inline]
     pub(crate) fn bit_pos(&self) -> usize {
         self.ptr * 8 - self.bits_left as usize
+    }
+
+    /// Skips an OBU extension: everything up to the last set bit of the
+    /// payload, which is the trailing bit. Fails when no bit is set after the
+    /// extension flag that was just read (dav2d read_extension_bits).
+    pub(crate) fn skip_extension(&mut self) -> bool {
+        let pos = self.bit_pos();
+        let Some(last) = self.data.iter().rposition(|&b| b != 0) else {
+            return false;
+        };
+        let trailing = last * 8 + 7 - self.data[last].trailing_zeros() as usize;
+        if self.error || trailing < pos {
+            return false;
+        }
+        self.skip_bits(trailing - pos);
+        !self.error
     }
 
     /// Skips `n` bits (used to skip a repeated frame header).
